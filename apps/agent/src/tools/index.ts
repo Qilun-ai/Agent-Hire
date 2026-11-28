@@ -6,6 +6,7 @@ import type { ApiClient } from "../api-client.js";
 import type { Scheduler } from "../scheduler.js";
 import type { Uploads } from "../uploads.js";
 import type { Preferences } from "../preferences.js";
+import { issueUrl, readLogs, type LogSource } from "./diagnostics.js";
 
 export interface ToolContext {
 	api: ApiClient;
@@ -40,8 +41,34 @@ function define<T extends TSchema>(tool: Omit<ToolDefinition<T>, "execute"> & { 
 
 const levelEnum = Type.Union(["intern", "fresher", "junior", "mid", "senior", "lead"].map((l) => Type.Literal(l)));
 
+interface CompanyRow {
+	company: string;
+	slug: string;
+	category: string;
+	est_minutes: number;
+	active_jobs: number;
+	last_scraped: string | null;
+	run_state?: string;
+	unavailable?: string;
+}
+
 export function buildTools(ctx: ToolContext): ToolDefinition[] {
 	const { api } = ctx;
+
+	/** Every verified company with its scrape speed, jobs indexed and last scrape. */
+	const scrapeableCompanies = async (): Promise<CompanyRow[]> => {
+		const listing = await api.get<Json>("/api/v1/jobindex/companies");
+		return ((listing.companies ?? []) as Json[]).map((c) => ({
+			company: String(c.company ?? c.slug ?? ""),
+			slug: String(c.slug ?? ""),
+			category: String(c.category ?? "unknown"),
+			est_minutes: c.est_seconds == null ? 9999 : Math.round(Number(c.est_seconds) / 6) / 10,
+			active_jobs: Number(c.active_jobs ?? 0),
+			last_scraped: c.last_import_at ? String(c.last_import_at) : null,
+			run_state: c.run_state ? String(c.run_state) : undefined,
+			unavailable: c.unavailable_reason ? String(c.unavailable_reason) : c.unavailable_group ? String(c.unavailable_group) : undefined,
+		}));
+	};
 
 	const profileSummary = async () => {
 		const p = (await api.get<Json>("/api/v1/profile")) ?? {};
@@ -257,26 +284,70 @@ export function buildTools(ctx: ToolContext): ToolDefinition[] {
 		}),
 
 		define({
+			name: "list_companies",
+			label: "Companies",
+			description:
+				"The company career sites Agent-Hire can scrape, with each one's speed category, estimated minutes per scrape, open jobs indexed, when it was last scraped, and why it is unavailable (if it is). Use it to pick companies for start_scrape, or to answer questions about coverage.",
+			parameters: Type.Object({
+				query: Type.Optional(Type.String({ description: "Part of a company name or slug" })),
+				category: Type.Optional(Type.Union(["fast", "quick", "medium", "slow", "very_slow"].map((c) => Type.Literal(c)))),
+				never_scraped: Type.Optional(Type.Boolean({ description: "Only companies with nothing indexed yet" })),
+				limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 300, default: 60 })),
+			}),
+			execute: async ({ query, category, never_scraped, limit }) => {
+				const all = await scrapeableCompanies();
+				const needle = String(query ?? "").toLowerCase();
+				const rows = all
+					.filter((c) => !needle || c.company.toLowerCase().includes(needle) || c.slug.includes(needle))
+					.filter((c) => !category || c.category === category)
+					.filter((c) => !never_scraped || !c.last_scraped);
+				const view = { total: rows.length, companies: rows.slice(0, limit ?? 60) };
+				return ok(compact(view), view);
+			},
+		}),
+
+		define({
 			name: "start_scrape",
 			label: "Start scraping",
 			description:
-				"Start a background scrape of company career sites: all 237 verified companies by default, a speed category, or named companies. Companies are grouped by how long one scrape takes (fast < 1 min, quick 1–5 min, medium 5–15 min, slow 15–60 min, very_slow > 1 h; see job_index_status). Runs always go fastest-first, so the first jobs land within minutes even in a full pass that takes hours. When the user wants results soon, offer the fast (and quick) categories first. Returns immediately — follow up with schedule_check to report progress later. Do not start one when a scrape is already running.",
+				"Start a background scrape of company career sites. Pick any set you judge useful: named companies (any number), speed categories, or `limit` companies chosen by `prefer` (fastest first, the stalest, or never scraped) — e.g. limit=20 prefer=fastest for quick fresh results. Companies are grouped by time per scrape (fast < 1 min, quick 1–5 min, medium 5–15 min, slow 15–60 min, very_slow > 1 h; see job_index_status / list_companies). Runs go fastest-first. Returns immediately — follow up with schedule_check. Do not start one while a scrape is running. Only a full scrape of every company needs the user's go-ahead (confirmed_by_user).",
 			parameters: Type.Object({
-				companies: Type.Optional(Type.Array(Type.String(), { description: "Company names or slugs" })),
+				companies: Type.Optional(Type.Array(Type.String(), { description: "Company names or slugs (any number)" })),
 				categories: Type.Optional(Type.Array(Type.Union(["fast", "quick", "medium", "slow", "very_slow"].map((c) => Type.Literal(c))), { description: "Speed categories to scrape" })),
+				limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 300, description: "Scrape this many companies, chosen by `prefer` (within `categories` if given)" })),
+				prefer: Type.Optional(Type.Union(["fastest", "stalest", "never_scraped"].map((c) => Type.Literal(c)), { description: "How `limit` picks companies (default fastest)" })),
 				confirmed_by_user: Type.Optional(Type.Boolean({
-					description: "Set true ONLY when the user explicitly asked for a scrape in this conversation (or said yes when you asked). Required for a full scrape, any speed category, or more than 10 companies.",
+					description: "Set true ONLY when the user explicitly asked for a full scrape of every company (or said yes when you asked).",
 				})),
 			}),
-			execute: async ({ companies, categories, confirmed_by_user }) => {
-				const big = !(companies ?? []).length || (categories ?? []).length > 0 || (companies ?? []).length > 10;
-				if (big && !confirmed_by_user) {
-					// A full or category scrape runs for hours against hundreds of career sites: never start one on a guess.
-					return ok("Not started: a scrape of this size needs the user's go-ahead. Ask the user whether to start it (it can take hours), then call again with confirmed_by_user=true. To look at one job the user linked, use read_web_page instead.",
+			execute: async ({ companies, categories, limit, prefer, confirmed_by_user }) => {
+				let names: string[] = companies ?? [];
+				let picked: CompanyRow[] = [];
+				if (limit) {
+					const pool = (await scrapeableCompanies())
+						.filter((c) => !c.unavailable && c.run_state !== "running")
+						.filter((c) => !(categories ?? []).length || (categories ?? []).includes(c.category))
+						.filter((c) => !names.length || names.some((n) => n.toLowerCase() === c.slug || n.toLowerCase() === c.company.toLowerCase()));
+					const order = prefer ?? "fastest";
+					const seen = (c: CompanyRow) => (c.last_scraped ? Date.parse(c.last_scraped) : 0);
+					pool.sort((a, b) =>
+						order === "stalest" ? seen(a) - seen(b) || a.est_minutes - b.est_minutes
+						: order === "never_scraped" ? Number(Boolean(a.last_scraped)) - Number(Boolean(b.last_scraped)) || a.est_minutes - b.est_minutes
+						: a.est_minutes - b.est_minutes);
+					picked = pool.slice(0, limit);
+					if (!picked.length) return ok("Not started: no scrapeable company matches that choice.", { started: false, reason: "no_match" });
+					names = picked.map((c) => String(c.slug));
+					categories = [];
+				}
+				const full = !names.length && !(categories ?? []).length;
+				if (full && !confirmed_by_user) {
+					// A full scrape runs for hours against every career site: never start one on a guess.
+					return ok("Not started: a full scrape of every company takes hours and needs the user's go-ahead. Ask, then call again with confirmed_by_user=true — or pick a smaller set (limit, categories or companies).",
 						{ started: false, reason: "needs_user_confirmation" });
 				}
-				const r = await api.post<Json>("/api/v1/jobindex/scrape", { companies: companies ?? [], categories: categories ?? [] });
-				return ok(compact(r), r);
+				const r = await api.post<Json>("/api/v1/jobindex/scrape", { companies: names, categories: categories ?? [] });
+				const view = picked.length ? { ...r, picked: picked.map((c) => c.company) } : r;
+				return ok(compact(view), view);
 			},
 		}),
 
@@ -288,6 +359,49 @@ export function buildTools(ctx: ToolContext): ToolDefinition[] {
 			execute: async () => {
 				const r = await api.get<Json>("/api/v1/jobindex/scrape");
 				return ok(compact(r), r);
+			},
+		}),
+
+		define({
+			name: "read_logs",
+			label: "Read logs",
+			description:
+				"Read Agent-Hire's own logs to find out why something failed: source=api (the server: scrapes, jobs, tailoring, email, errors), agent (this chat service and its tools), scraper (one scrape run; newest by default, or run_id from scrape_status). Secrets, e-mail addresses and phone numbers are masked. Use contains to filter (e.g. \"error\", a company slug). Read logs before guessing at a cause.",
+			parameters: Type.Object({
+				source: Type.Union(["api", "agent", "scraper"].map((c) => Type.Literal(c))),
+				lines: Type.Optional(Type.Integer({ minimum: 10, maximum: 1000, default: 200 })),
+				contains: Type.Optional(Type.String({ description: "Only lines containing this text (case-insensitive)" })),
+				run_id: Type.Optional(Type.String({ description: "Scraper only: the run id" })),
+			}),
+			execute: async ({ source, lines, contains, run_id }) => {
+				let runsDir: string | undefined;
+				if (source === "scraper" && !process.env.AGENT_HIRE_SCRAPE_RUNS_DIR) {
+					const status = await api.get<Json>("/api/v1/jobindex/status").catch(() => ({}) as Json);
+					if (status.jobs_dir) runsDir = `${String(status.jobs_dir)}/runs`;
+				}
+				const result = await readLogs({ source: source as LogSource, lines: lines ?? 200, contains, runId: run_id, runsDir });
+				const header = result.files.length ? `${result.source} log (${result.files.map((f) => f.split(/[/\\]/).pop()).join(", ")}):` : result.note ?? "No log found.";
+				return ok(result.text ? `${header}\n${result.text}` : header, { source: result.source, files: result.files, lines: result.text.split("\n").length });
+			},
+		}),
+
+		define({
+			name: "report_issue",
+			label: "Draft an issue",
+			description:
+				"When something failed because of a bug in Agent-Hire itself (not the user's setup, a missing key, a site being down or a rate limit), draft a GitHub issue for the Agent-Hire maintainers. Read the logs first and include the few relevant lines. Returns a link that opens GitHub with the issue filled in; the user reviews it and presses Submit — nothing is posted automatically. Show the link to the user, explain in one sentence why it is Agent-Hire's fault, and never include the user's personal details.",
+			parameters: Type.Object({
+				title: Type.String({ description: "Short and specific, e.g. 'Scrape of Workday sites stops at 0 jobs'" }),
+				what_happened: Type.String({ description: "What went wrong, in plain words" }),
+				expected: Type.Optional(Type.String()),
+				steps: Type.Optional(Type.String({ description: "How to reproduce, as numbered steps" })),
+				log_excerpt: Type.Optional(Type.String({ description: "The relevant log lines (they are masked again)" })),
+			}),
+			execute: async ({ title, what_happened, expected, steps, log_excerpt }) => {
+				const boot = await api.get<Json>("/bootstrap").catch(() => ({}) as Json);
+				const draft = issueUrl({ title, whatHappened: what_happened, expected, steps, logExcerpt: log_excerpt, version: boot.version ? String(boot.version) : undefined });
+				const note = draft.truncated ? " (the log excerpt was shortened to fit the link)" : "";
+				return ok(`Issue draft ready${note}. Give the user this link to review and submit on GitHub:\n[Open the issue on GitHub](${draft.url})`, { url: draft.url, body: draft.body, truncated: draft.truncated });
 			},
 		}),
 

@@ -91,6 +91,7 @@ confine_environment() {
   export AGENT_HIRE_SCRAPE_RUNS_DIR="$DATA/scrape-runs"
   export AGENT_HIRE_AGENT_DIR="$DATA/agent"
   export AGENT_HIRE_RUN_DIR="$RUN"
+  export AGENT_HIRE_LOG_DIR="$LOGS"
   # The agent serves the web UI and forwards /api, /ws and /bootstrap to the API.
   export AGENT_HIRE_WEB_DIST="$APP/web/dist"
   export AGENT_HIRE_SCRAPER_DIR="$APP/scraper"
