@@ -221,6 +221,20 @@ fn json_list(row: &Map<String, Value>, key: &str) -> Vec<String> {
     serde_json::from_str::<Vec<String>>(text(row, key)).unwrap_or_default()
 }
 
+/// The moment `minutes` from now, in the same ISO form as `started_at` (so strings compare in order).
+fn deadline_after(minutes: i64) -> String {
+    DateTime::now_utc()
+        .minus_seconds(-minutes * 60)
+        .isoformat_seconds()
+}
+
+/// Whether a running run has used up its time budget.
+fn past_deadline(run: &Map<String, Value>) -> bool {
+    run.get("deadline")
+        .and_then(Value::as_str)
+        .is_some_and(|deadline| store::now_iso().as_str() >= deadline)
+}
+
 /// The public view of a run.
 pub fn public(row: Option<&Map<String, Value>>) -> Value {
     let Some(row) = row else { return Value::Null };
@@ -231,11 +245,18 @@ pub fn public(row: Option<&Map<String, Value>>) -> Value {
         .filter(|slug| !imported.contains(*slug))
         .take(20)
         .collect();
-    json!({
+    let mut view = json!({
         "id": row.get("id"), "kind": row.get("kind"), "status": row.get("status"), "started_at": row.get("started_at"),
         "finished_at": row.get("finished_at"), "companies_planned": planned.len(), "companies_done": imported.len(),
         "new_jobs": row.get("new_jobs"), "seen_jobs": row.get("seen_jobs"), "remaining": remaining,
-    })
+    });
+    if let Some(deadline) = row.get("deadline").filter(|value| !value.is_null()) {
+        view["deadline"] = deadline.clone();
+    }
+    if let Some(error) = row.get("error").filter(|value| !value.is_null()) {
+        view["stop_reason"] = error.clone();
+    }
+    view
 }
 
 /// `{active, recent, refresh_hours}`, or `{run}` for one run id.
@@ -303,12 +324,15 @@ fn uv() -> PathBuf {
 }
 
 /// Starts a scrape. No companies and no categories means every verified company.
+/// Starts a background scrape. With `budget_minutes`, the run is stopped once that much time has
+/// passed (companies finished by then are kept).
 pub fn start_run(
     index: &JobIndex,
     scraper: &Path,
     companies: &[String],
     categories: &[String],
     concurrency: Option<i64>,
+    budget_minutes: Option<i64>,
     kind: &str,
 ) -> rusqlite::Result<Value> {
     let speeds = company_speeds(index, scraper);
@@ -437,8 +461,17 @@ pub fn start_run(
         let _ = child.wait();
     });
     connection.execute(
-        "INSERT INTO runs(id, kind, status, started_at, companies, pid, output_dir) VALUES(?1,?2,?3,?4,?5,?6,?7)",
-        params![run_id, kind, "running", store::now_iso(), python_json_dumps(&json!(slugs), true), pid, out.to_string_lossy()],
+        "INSERT INTO runs(id, kind, status, started_at, companies, pid, output_dir, deadline) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+        params![
+            run_id,
+            kind,
+            "running",
+            store::now_iso(),
+            python_json_dumps(&json!(slugs), true),
+            pid,
+            out.to_string_lossy(),
+            budget_minutes.map(deadline_after)
+        ],
     )?;
     let row = connection.query_row("SELECT * FROM runs WHERE id=?1", [&run_id], row_object)?;
     Ok(json!({ "started": true, "run": public(Some(&row)), "unknown": unknown }))
@@ -616,7 +649,19 @@ pub fn tick(
         let connection = index.connect()?;
         if let Some(run) = active_run(&connection)? {
             import_with_notify(&connection, &run, &mut notify)?;
-            if mode == TickMode::Periodic && !alive(run["pid"].as_i64()) {
+            if past_deadline(&run) {
+                // The time budget is up: stop the scraper and keep what it finished.
+                if let Some(pid) = run["pid"].as_i64().filter(|pid| alive(Some(*pid))) {
+                    stop_process_tree(pid);
+                }
+                import_with_notify(&connection, &run, &mut notify)?;
+                connection.execute(
+                    "UPDATE runs SET status='stopped', finished_at=?1, error='time_budget_reached' WHERE id=?2 AND status='running'",
+                    params![store::now_iso(), text(&run, "id")],
+                )?;
+                cleanup(text(&run, "output_dir"));
+                notify();
+            } else if mode == TickMode::Periodic && !alive(run["pid"].as_i64()) {
                 let id = text(&run, "id");
                 let fresh =
                     connection.query_row("SELECT * FROM runs WHERE id=?1", [id], row_object)?;
@@ -679,7 +724,7 @@ pub fn maybe_start_refresh(
     if !refresh_due(&connection, hours, DateTime::now_utc())? {
         return Ok(None);
     }
-    start_run(index, scraper, &[], &[], None, "refresh").map(Some)
+    start_run(index, scraper, &[], &[], None, None, "refresh").map(Some)
 }
 
 fn refresh_due(connection: &Connection, hours: f64, now: DateTime) -> rusqlite::Result<bool> {
@@ -722,7 +767,37 @@ mod tests {
     use rusqlite::{Connection, params};
     use serde_json::json;
 
-    use super::{DateTime, refresh_due, refresh_hours, speed_category};
+    use super::{
+        DateTime, deadline_after, past_deadline, refresh_due, refresh_hours, speed_category,
+    };
+
+    #[test]
+    fn a_run_is_past_its_budget_only_after_the_deadline() {
+        let soon = deadline_after(5);
+        assert!(
+            soon > crate::store::now_iso(),
+            "a 5-minute budget ends in the future, got {soon}"
+        );
+        let running = json!({"deadline": soon})
+            .as_object()
+            .cloned()
+            .expect("an object");
+        assert!(!past_deadline(&running));
+        let over = DateTime::now_utc().minus_seconds(60).isoformat_seconds();
+        let expired = json!({"deadline": over})
+            .as_object()
+            .cloned()
+            .expect("an object");
+        assert!(past_deadline(&expired));
+        let unlimited = json!({"deadline": null})
+            .as_object()
+            .cloned()
+            .expect("an object");
+        assert!(
+            !past_deadline(&unlimited),
+            "runs without a budget never expire"
+        );
+    }
 
     #[test]
     fn schedules_refresh_only_after_a_due_full_scrape() {

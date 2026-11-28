@@ -179,11 +179,16 @@ async def execute(args):
                         result = Result(company.name, source.url, source.adapter,
                                         errors=["adapter_not_implemented"])
                     else:
-                        adapter = adapter_type(http, company, source, options)
+                        adapter = None
                         try:
+                            # Construction can reject a source too; that must fail this source, not the run.
+                            adapter = adapter_type(http, company, source, options)
                             result = await adapter.run()
                         except Exception as exc:
-                            result = adapter.result
+                            if adapter is None:
+                                result = Result(company.name, source.url, source.adapter, errors=[])
+                            else:
+                                result = adapter.result
                             result.listing_complete = False
                             result.errors.append(f"{type(exc).__name__}: {exc}")
                     if company.scope != "company":
@@ -228,10 +233,22 @@ async def execute(args):
                         started = time.perf_counter()
                         attempt.update(status="running", started_at=now(), queue_wait_seconds=round(elapsed(queued), 6))
                         return await collect(company, attempt, started)
-                except BaseException as exc:
-                    attempt["status"] = "interrupted" if isinstance(exc, (asyncio.CancelledError, KeyboardInterrupt)) else "failed"
+                except (asyncio.CancelledError, KeyboardInterrupt) as exc:
+                    attempt["status"] = "interrupted"
                     attempt["error"] = f"{type(exc).__name__}: {exc}"
                     raise
+                except Exception as exc:
+                    # One company's failure is recorded as that company's result; it must never cancel the
+                    # companies still queued behind it.
+                    attempt["status"] = "failed"
+                    attempt["error"] = f"{type(exc).__name__}: {exc}"
+                    if store:
+                        store.save_company(company, {
+                            "company": company.name, "careers_url": company.careers_url, "status": "failed",
+                            "jobs_collected": 0, "descriptions_verified": 0, "sources": [], "notes": company.notes,
+                            "errors": [attempt["error"]], "warnings": [], "finished_at": now()})
+                    print(f"{company.name}: failed; {attempt['error']}", flush=True)
+                    return False
                 finally:
                     attempt["finished_at"] = now()
                     if started is not None:
