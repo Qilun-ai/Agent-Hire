@@ -364,6 +364,9 @@ def _response_summary(response, *, html: bool = False, json: bool = False,
 class Zepto(Adapter):
     """Follow only Zepto's published Darwinbox candidate board."""
 
+    # Where this reviewed flow starts; the registered-company fallback (cli.py) uses it.
+    START_URL = LISTING_URL
+
     VERIFICATION_REVISION = "zepto.official-careers-darwinbox-zero-board.1"
 
     def __init__(self, http, company, source, options, *, initial_capture=None,

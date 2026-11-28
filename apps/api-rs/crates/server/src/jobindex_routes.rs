@@ -317,6 +317,16 @@ fn company_listing(
                 .cloned()
                 .unwrap_or(Value::Null),
         );
+        // How the last attempt went: complete / partial / failed (with the scraper's reason), and
+        // when the company last produced jobs (None means never: a retry candidate).
+        for key in ["last_status", "last_error", "last_success_at"] {
+            out.insert(
+                key.to_owned(),
+                info.and_then(|i| i.get(key))
+                    .cloned()
+                    .unwrap_or(Value::Null),
+            );
+        }
         out.insert(
             "est_seconds".to_owned(),
             speed.get("seconds").cloned().unwrap_or(Value::Null),

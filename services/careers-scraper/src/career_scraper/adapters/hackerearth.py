@@ -318,6 +318,9 @@ def parse_canonical_detail(job, content: str, response_url: str, response_sha256
 class HackerEarth(Adapter):
     """HackerEarth's official careers page and its exact JazzHR company board."""
 
+    # Where this reviewed flow starts; the registered-company fallback (cli.py) uses it.
+    START_URL = LISTING_URL
+
     VERIFICATION_REVISION = "2026-11-07.hackerearth.jazzhr-embed.1"
 
     async def run(self):

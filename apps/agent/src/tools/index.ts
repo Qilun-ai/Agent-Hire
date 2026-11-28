@@ -47,7 +47,12 @@ interface CompanyRow {
 	category: string;
 	est_minutes: number;
 	active_jobs: number;
+	/** When the company last produced jobs; null = never (a retry candidate). */
 	last_scraped: string | null;
+	/** How the last attempt went: complete, partial or failed. */
+	last_status?: string;
+	/** The scraper's reason when the last attempt failed. */
+	last_error?: string;
 	run_state?: string;
 	unavailable?: string;
 }
@@ -64,7 +69,9 @@ export function buildTools(ctx: ToolContext): ToolDefinition[] {
 			category: String(c.category ?? "unknown"),
 			est_minutes: c.est_seconds == null ? 9999 : Math.round(Number(c.est_seconds) / 6) / 10,
 			active_jobs: Number(c.active_jobs ?? 0),
-			last_scraped: c.last_import_at ? String(c.last_import_at) : null,
+			last_scraped: c.last_success_at ? String(c.last_success_at) : null,
+			last_status: c.last_status ? String(c.last_status) : undefined,
+			last_error: c.last_error ? String(c.last_error) : undefined,
 			run_state: c.run_state ? String(c.run_state) : undefined,
 			unavailable: c.unavailable_reason ? String(c.unavailable_reason) : c.unavailable_group ? String(c.unavailable_group) : undefined,
 		}));
@@ -287,20 +294,22 @@ export function buildTools(ctx: ToolContext): ToolDefinition[] {
 			name: "list_companies",
 			label: "Companies",
 			description:
-				"The company career sites Agent-Hire can scrape, with each one's speed category, estimated minutes per scrape, open jobs indexed, when it was last scraped, and why it is unavailable (if it is). Use it to pick companies for start_scrape, or to answer questions about coverage.",
+				"The company career sites Agent-Hire can scrape, with each one's speed category, estimated minutes per scrape, open jobs indexed, when it last produced jobs (last_scraped), how the last attempt went (last_status complete/partial/failed, with last_error) and why it is unavailable (if it is). A complete scrape with 0 jobs means the company has no openings now. Use it to pick companies for start_scrape, to find failing ones, or to answer questions about coverage.",
 			parameters: Type.Object({
 				query: Type.Optional(Type.String({ description: "Part of a company name or slug" })),
 				category: Type.Optional(Type.Union(["fast", "quick", "medium", "slow", "very_slow"].map((c) => Type.Literal(c)))),
-				never_scraped: Type.Optional(Type.Boolean({ description: "Only companies with nothing indexed yet" })),
+				never_scraped: Type.Optional(Type.Boolean({ description: "Only companies that have never produced jobs" })),
+				failing: Type.Optional(Type.Boolean({ description: "Only companies whose last attempt failed (see last_error)" })),
 				limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 300, default: 60 })),
 			}),
-			execute: async ({ query, category, never_scraped, limit }) => {
+			execute: async ({ query, category, never_scraped, failing, limit }) => {
 				const all = await scrapeableCompanies();
 				const needle = String(query ?? "").toLowerCase();
 				const rows = all
 					.filter((c) => !needle || c.company.toLowerCase().includes(needle) || c.slug.includes(needle))
 					.filter((c) => !category || c.category === category)
-					.filter((c) => !never_scraped || !c.last_scraped);
+					.filter((c) => !never_scraped || !c.last_scraped)
+					.filter((c) => !failing || c.last_status === "failed");
 				const view = { total: rows.length, companies: rows.slice(0, limit ?? 60) };
 				return ok(compact(view), view);
 			},
@@ -315,7 +324,7 @@ export function buildTools(ctx: ToolContext): ToolDefinition[] {
 				companies: Type.Optional(Type.Array(Type.String(), { description: "Company names or slugs (any number)" })),
 				categories: Type.Optional(Type.Array(Type.Union(["fast", "quick", "medium", "slow", "very_slow"].map((c) => Type.Literal(c))), { description: "Speed categories to scrape" })),
 				limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 300, description: "Scrape this many companies, chosen by `prefer` (within `categories` if given)" })),
-				prefer: Type.Optional(Type.Union(["fastest", "stalest", "never_scraped"].map((c) => Type.Literal(c)), { description: "How `limit` picks companies (default fastest)" })),
+				prefer: Type.Optional(Type.Union(["fastest", "stalest", "never_scraped", "failed"].map((c) => Type.Literal(c)), { description: "How `limit` picks companies (default fastest; failed = retry the ones whose last attempt failed)" })),
 				budget_minutes: Type.Optional(Type.Integer({ minimum: 1, maximum: 1440, description: "Stop the run after this many minutes (keeps what finished)" })),
 				confirmed_by_user: Type.Optional(Type.Boolean({
 					description: "Set true ONLY when the user explicitly asked for a full scrape of every company (or said yes when you asked).",
@@ -334,6 +343,7 @@ export function buildTools(ctx: ToolContext): ToolDefinition[] {
 					pool.sort((a, b) =>
 						order === "stalest" ? seen(a) - seen(b) || a.est_minutes - b.est_minutes
 						: order === "never_scraped" ? Number(Boolean(a.last_scraped)) - Number(Boolean(b.last_scraped)) || a.est_minutes - b.est_minutes
+						: order === "failed" ? Number(b.last_status === "failed") - Number(a.last_status === "failed") || a.est_minutes - b.est_minutes
 						: a.est_minutes - b.est_minutes);
 					picked = pool.slice(0, limit);
 					if (!picked.length) return ok("Not started: no scrapeable company matches that choice.", { started: false, reason: "no_match" });
@@ -370,7 +380,7 @@ export function buildTools(ctx: ToolContext): ToolDefinition[] {
 		define({
 			name: "scrape_status",
 			label: "Scrape progress",
-			description: "Progress of the running scrape and the last few runs (companies done, new jobs found).",
+			description: "Progress of the running scrape and the last few runs: companies done, added_jobs (postings added to the index, including companies scraped for the first time), new_jobs (postings that appeared since a company's previous scrape; a company's first scrape is a baseline and adds 0 here), and stop_reason when a run ended early (time_budget_reached, scraper_exited_early).",
 			parameters: Type.Object({}),
 			execute: async () => {
 				const r = await api.get<Json>("/api/v1/jobindex/scrape");

@@ -412,7 +412,11 @@ def parse_active_jobs(value, departments: list[dict] | None = None) -> dict:
             raise ValueError(f"Jupiter Keka job {identity} department is absent from the portal department list")
         locations = row.get("jobLocations")
         if not isinstance(locations, list) or not locations:
-            raise ValueError(f"Jupiter Keka job {identity} has no jobLocations")
+            # A posting without a location is still a real opening: keep it (and note it) rather than
+            # failing every other Jupiter job with it.
+            issues.append(f"jobLocations_missing:{identity}")
+            locations = []
+            row = {**row, "jobLocations": []}
         for location in locations:
             if not isinstance(location, dict) or not (normalized_title(location.get("name")) or normalized_title(location.get("city"))):
                 raise ValueError(f"Jupiter Keka job {identity} has an unidentified job location")

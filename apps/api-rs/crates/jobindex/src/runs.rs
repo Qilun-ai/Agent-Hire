@@ -249,6 +249,7 @@ pub fn public(row: Option<&Map<String, Value>>) -> Value {
         "id": row.get("id"), "kind": row.get("kind"), "status": row.get("status"), "started_at": row.get("started_at"),
         "finished_at": row.get("finished_at"), "companies_planned": planned.len(), "companies_done": imported.len(),
         "new_jobs": row.get("new_jobs"), "seen_jobs": row.get("seen_jobs"), "remaining": remaining,
+        "added_jobs": row.get("added_jobs").cloned().unwrap_or(json!(0)),
     });
     if let Some(deadline) = row.get("deadline").filter(|value| !value.is_null()) {
         view["deadline"] = deadline.clone();
@@ -427,6 +428,22 @@ pub fn start_run(
     for slug in &slugs {
         command.args(["--company", slug]);
     }
+    // A company that runs far past its usual time is stuck: give each one a cap of four times its
+    // measured time (at least 4 minutes, at most 4 hours) so it cannot hold a worker indefinitely.
+    let caps: Map<String, Value> = slugs
+        .iter()
+        .filter_map(|slug| {
+            let seconds = speeds.get(slug)?.get("seconds")?.as_f64()?;
+            Some((
+                slug.clone(),
+                json!((seconds * 4.0).clamp(240.0, 14_400.0).round()),
+            ))
+        })
+        .collect();
+    let caps_path = out.join("company-timeouts.json");
+    if !caps.is_empty() && fs::write(&caps_path, Value::Object(caps).to_string()).is_ok() {
+        command.arg("--company-timeouts").arg(&caps_path);
+    }
     let log = File::options()
         .create(true)
         .append(true)
@@ -511,6 +528,25 @@ pub fn stop_run(index: &JobIndex, run_id: Option<&str>) -> rusqlite::Result<Valu
     Ok(json!({ "stopped": true, "run": public(Some(&fresh)) }))
 }
 
+/// The scraper's reason when a company failed outright (no jobs); `None` when it collected jobs.
+fn report_failure(report: &Value) -> Option<String> {
+    if report["status"].as_str() != Some("failed") {
+        return None;
+    }
+    let errors = report["errors"].as_array().into_iter().flatten();
+    let source_errors = report["sources"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|source| source["errors"].as_array().into_iter().flatten());
+    let reason = errors
+        .chain(source_errors)
+        .filter_map(Value::as_str)
+        .find(|text| !text.trim().is_empty())
+        .unwrap_or("no jobs found and no error reported");
+    Some(reason.chars().take(500).collect())
+}
+
 fn report_complete(report: &Value) -> bool {
     if matches!(report["status"].as_str(), Some("complete" | "verified")) {
         return true;
@@ -586,7 +622,9 @@ fn import_with_notify(
                 .sum();
             (total != 0.0).then_some(total)
         });
-        let records = company_records(&database, &company)?;
+        // Derive the rows before taking the write lock: it is the slow part of an import.
+        let records = store::prepare_records(company_records(&database, &company)?, &slug);
+        let failure = report_failure(&report);
         let transaction = Transaction::new_unchecked(connection, TransactionBehavior::Immediate)?;
         let current =
             transaction.query_row("SELECT * FROM runs WHERE id=?1", [&run_id], row_object)?;
@@ -598,19 +636,21 @@ fn import_with_notify(
             &transaction,
             &slug,
             &company,
-            records.into_iter(),
+            records,
             &run_id,
             report_complete(&report),
+            failure.as_deref(),
             duration,
         )?;
         imported.push(slug);
         imported.sort();
         transaction.execute(
-            "UPDATE runs SET imported=?1, new_jobs=new_jobs+?2, seen_jobs=seen_jobs+?3 WHERE id=?4",
+            "UPDATE runs SET imported=?1, new_jobs=new_jobs+?2, seen_jobs=seen_jobs+?3, added_jobs=added_jobs+?4 WHERE id=?5",
             params![
                 python_json_dumps(&json!(imported), true),
                 counts.new as i64,
                 counts.seen as i64,
+                counts.inserted as i64,
                 run_id
             ],
         )?;
@@ -672,6 +712,13 @@ pub fn tick(
                     "finished_partial"
                 };
                 finish_run(&connection, &fresh, status)?;
+                if status == "finished_partial" {
+                    // The scraper process ended before every company reported (a crash or a kill).
+                    connection.execute(
+                        "UPDATE runs SET error='scraper_exited_early' WHERE id=?1 AND error IS NULL",
+                        [text(&fresh, "id")],
+                    )?;
+                }
             }
         }
     }

@@ -1149,7 +1149,7 @@
         },
         {
           "active_jobs": 0,
-          "careers_url": "https://www.elastic.co/careers/jobs",
+          "careers_url": "https://www.elastic.co/careers",
           "category": "fast",
           "company": "Elastic",
           "est_basis": "recorded",
@@ -1554,7 +1554,7 @@
         },
         {
           "active_jobs": 0,
-          "careers_url": "https://www.hashicorp.com/en/career",
+          "careers_url": "https://www.hashicorp.com/en/careers",
           "category": "fast",
           "company": "HashiCorp",
           "est_basis": "recorded",

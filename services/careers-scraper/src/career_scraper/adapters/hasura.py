@@ -591,6 +591,9 @@ def detail_record(detail: dict, listing_row: dict) -> dict:
 class Hasura(Adapter):
     """Company-specific PromptQL/Gem board flow published from Hasura's own careers URL."""
 
+    # Where this reviewed flow starts; the registered-company fallback (cli.py) uses it.
+    START_URL = LISTING_URL
+
     async def _post(self, operations: list[dict]) -> tuple[Any, str]:
         response = await self.http.request(
             "POST", API_URL, headers={"batch": "true"}, json=operations
