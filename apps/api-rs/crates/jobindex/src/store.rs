@@ -299,6 +299,9 @@ impl JobIndex {
                 [],
             )?;
         }
+        if !table_columns(connection, "runs")?.contains("deadline") {
+            connection.execute("ALTER TABLE runs ADD COLUMN deadline TEXT", [])?;
+        }
         backfill_countries(connection)?;
         let card = format!("active, {}, {}", posted_expr(""), CARD_COLUMNS.join(", "));
         let stored: Option<String> = connection

@@ -401,7 +401,8 @@ class Myntra(Adapter):
 
     def __init__(self, http, company, source, options):
         super().__init__(http, company, source, options)
-        if source.url != JOBS_HOME:
+        # The registered careers URL (careers.myntra.com) runs the same reviewed flow from the jobs home.
+        if source.url != JOBS_HOME and not source.options.get("registered_company_flow"):
             raise ValueError("Myntra source URL must be the inspected jobs.myntra.com/home page")
         self.workspace: str | None = None
         self.api_headers: dict[str, str] = {}

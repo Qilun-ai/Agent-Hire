@@ -873,7 +873,11 @@ pub async fn scrape(State(state): State<Arc<AppState>>, body: Bytes) -> Response
         None | Some(Value::Null) => None,
         Some(_) => reader.integer("concurrency", Some(1), Some(12)),
     };
-    reader.forbid_extra(&["companies", "categories", "concurrency"]);
+    let budget_minutes = match body.get("budget_minutes") {
+        None | Some(Value::Null) => None,
+        Some(_) => reader.integer("budget_minutes", Some(1), Some(1440)),
+    };
+    reader.forbid_extra(&["companies", "categories", "concurrency", "budget_minutes"]);
     if let Err(response) = reader.finish() {
         return response;
     }
@@ -898,6 +902,7 @@ pub async fn scrape(State(state): State<Arc<AppState>>, body: Bytes) -> Response
             &companies,
             &categories,
             concurrency,
+            budget_minutes,
             "manual",
         )
     })

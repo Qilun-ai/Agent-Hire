@@ -310,17 +310,18 @@ export function buildTools(ctx: ToolContext): ToolDefinition[] {
 			name: "start_scrape",
 			label: "Start scraping",
 			description:
-				"Start a background scrape of company career sites. Pick any set you judge useful: named companies (any number), speed categories, or `limit` companies chosen by `prefer` (fastest first, the stalest, or never scraped) — e.g. limit=20 prefer=fastest for quick fresh results. Companies are grouped by time per scrape (fast < 1 min, quick 1–5 min, medium 5–15 min, slow 15–60 min, very_slow > 1 h; see job_index_status / list_companies). Runs go fastest-first. Returns immediately — follow up with schedule_check. Do not start one while a scrape is running. Only a full scrape of every company needs the user's go-ahead (confirmed_by_user).",
+				"Start a background scrape of company career sites. Pick any set you judge useful: named companies (any number), speed categories, or `limit` companies chosen by `prefer` (fastest first, the stalest, or never scraped) — e.g. limit=20 prefer=fastest for quick fresh results. Companies are grouped by time per scrape (fast < 1 min, quick 1–5 min, medium 5–15 min, slow 15–60 min, very_slow > 1 h; see job_index_status / list_companies). Runs go fastest-first. Set budget_minutes to cap how long the run may take (it stops by itself then and keeps every company finished so far) — choose it from the companies' estimated minutes and how soon the user wants results. Returns immediately — follow up with schedule_check. Do not start one while a scrape is running (stop_scrape it first if needed). Only a full scrape of every company needs the user's go-ahead (confirmed_by_user).",
 			parameters: Type.Object({
 				companies: Type.Optional(Type.Array(Type.String(), { description: "Company names or slugs (any number)" })),
 				categories: Type.Optional(Type.Array(Type.Union(["fast", "quick", "medium", "slow", "very_slow"].map((c) => Type.Literal(c))), { description: "Speed categories to scrape" })),
 				limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 300, description: "Scrape this many companies, chosen by `prefer` (within `categories` if given)" })),
 				prefer: Type.Optional(Type.Union(["fastest", "stalest", "never_scraped"].map((c) => Type.Literal(c)), { description: "How `limit` picks companies (default fastest)" })),
+				budget_minutes: Type.Optional(Type.Integer({ minimum: 1, maximum: 1440, description: "Stop the run after this many minutes (keeps what finished)" })),
 				confirmed_by_user: Type.Optional(Type.Boolean({
 					description: "Set true ONLY when the user explicitly asked for a full scrape of every company (or said yes when you asked).",
 				})),
 			}),
-			execute: async ({ companies, categories, limit, prefer, confirmed_by_user }) => {
+			execute: async ({ companies, categories, limit, prefer, budget_minutes, confirmed_by_user }) => {
 				let names: string[] = companies ?? [];
 				let picked: CompanyRow[] = [];
 				if (limit) {
@@ -345,9 +346,24 @@ export function buildTools(ctx: ToolContext): ToolDefinition[] {
 					return ok("Not started: a full scrape of every company takes hours and needs the user's go-ahead. Ask, then call again with confirmed_by_user=true — or pick a smaller set (limit, categories or companies).",
 						{ started: false, reason: "needs_user_confirmation" });
 				}
-				const r = await api.post<Json>("/api/v1/jobindex/scrape", { companies: names, categories: categories ?? [] });
+				const r = await api.post<Json>("/api/v1/jobindex/scrape", {
+					companies: names,
+					categories: categories ?? [],
+					...(budget_minutes ? { budget_minutes } : {}),
+				});
 				const view = picked.length ? { ...r, picked: picked.map((c) => c.company) } : r;
 				return ok(compact(view), view);
+			},
+		}),
+
+		define({
+			name: "stop_scrape",
+			label: "Stop scraping",
+			description: "Stop the running scrape now. Companies already finished stay in the index; the rest are skipped. Use it when the user asks to stop, or before starting a different scrape.",
+			parameters: Type.Object({}),
+			execute: async () => {
+				const r = await api.post<Json>("/api/v1/jobindex/scrape/stop", {});
+				return ok(compact(r), r);
 			},
 		}),
 
