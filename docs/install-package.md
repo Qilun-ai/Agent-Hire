@@ -17,15 +17,16 @@ runs its installer, which shows numbered steps and progress bars:
 2. asks where to install (default `~/Agent-Hire`; an existing install is found and updated),
 3. installs the app, keeping your data and settings on updates,
 4. prepares the careers scraper (a private Python under the install folder),
-5. downloads the two job classifier models from Hugging Face (about 450 MB),
+5. downloads the MiniLM text-matching model (about 90 MB) and the two job classifier models (about
+   450 MB) from Hugging Face, once (updates keep them),
 6. adds the `agent-hire` command to your PATH and a menu entry, then starts the app.
 
 Pass options after `bash -s --` (Linux) or set them when running the downloaded `install.ps1`
 (Windows), for example `curl -fsSL …/install.sh | bash -s -- --yes --dir ~/Apps/Agent-Hire`.
 
-The package carries everything it needs (the API server, the web UI, the agent with its own
-Node.js, the browser extension, the careers scraper with its own uv, and the MiniLM model), so the
-computer needs no developer tools.
+The package carries the app itself (the API server, the web UI, the agent with its own Node.js, the
+browser extension, and the careers scraper with its own uv), so the computer needs no developer
+tools. The models are downloaded by the installer.
 
 ## Building the packages
 
@@ -37,7 +38,7 @@ From a checkout with the developer toolchain (see [getting-started.md](getting-s
 ```
 
 `--no-build` reuses existing build output and `--no-archive` skips the archive. The first run
-downloads the Node.js runtime, uv and MiniLM into `dist/.cache` and verifies their checksums.
+downloads the Node.js runtime and uv into `dist/.cache` and verifies their checksums.
 
 The Windows package is cross-compiled on Linux with
 [cargo-xwin](https://github.com/rust-cross/cargo-xwin) (`cargo install --locked cargo-xwin`,
@@ -126,7 +127,12 @@ AGENT_HIRE_DECISION_API_MODEL=…
 
 The app's values win when both are set.
 
-## Job classifier models
+## Models
+
+The MiniLM text-matching model (`sentence-transformers/all-MiniLM-L6-v2`, Apache-2.0) ranks and
+searches jobs. The installer downloads it once into `data/app/models` and every update keeps it; if
+the download fails, search falls back to keyword matching until the next `agent-hire update`.
+
 
 The job level and department classifiers are licensed separately and are not part of the package.
 Without them, levels and departments come from built-in rules. The installer downloads them from

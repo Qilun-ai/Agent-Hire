@@ -12,12 +12,14 @@
     agent-hire open       start if needed, then open the app in the browser
     agent-hire logs       show the end of the logs
     agent-hire version    print the installed version
-    agent-hire update     download the latest release and update this install (keeps your data)
+    agent-hire update     update to the latest release if there is a newer one (keeps your data)
     agent-hire uninstall  remove the app (asks before deleting your data)
 #>
 [CmdletBinding()]
 param(
-    [Parameter(Position = 0)][string]$Command = 'start'
+    [Parameter(Position = 0)][string]$Command = 'start',
+    # update only: reinstall even when this version is already the latest
+    [switch]$Force
 )
 
 $ErrorActionPreference = 'Stop'
@@ -237,11 +239,37 @@ function Remove-App {
     Start-Process -FilePath cmd.exe -ArgumentList "/c timeout /t 2 >nul & del `"$PSCommandPath`"" -WindowStyle Hidden
 }
 
-# Runs the one-line installer for this folder: it downloads the latest release and updates in place.
-function Update-App {
+# Checks the latest release first and downloads only when it is newer ('update -Force' reinstalls);
+# the update runs the one-line installer for this folder.
+function Update-App([switch]$Force) {
     $repo = if ($env:AGENT_HIRE_REPO) { $env:AGENT_HIRE_REPO } else { 'Qilun-ai/Agent-Hire' }
-    $current = Get-Content -LiteralPath (Join-Path $App 'VERSION') -ErrorAction SilentlyContinue
-    Write-Host "Updating Agent-Hire $current in $InstallDir to the latest release..."
+    $current = (Get-Content -LiteralPath (Join-Path $App 'VERSION') -ErrorAction SilentlyContinue | Select-Object -First 1)
+    [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+    Write-Host 'Checking for a newer version...'
+    $release = Invoke-RestMethod -Uri "https://api.github.com/repos/$repo/releases/latest" -Headers @{ 'User-Agent' = 'Agent-Hire-Updater/1.0' }
+    $asset = $release.assets | Where-Object { $_.name -like 'agent-hire-*-windows-x86_64.zip' } | Select-Object -First 1
+    if (-not $asset) { throw 'The latest release has no Windows package.' }
+    $latest = $asset.name -replace '^agent-hire-', '' -replace '-windows-x86_64\.zip$', ''
+    if (-not $Force) {
+        if ($latest -eq $current) { Write-Host "Agent-Hire $current is up to date." -ForegroundColor Green; return }
+        # 0.2.0-202611281430.04e78f5: compare the base version, then the build time (day-only stamps
+        # from older versions count as midnight). The commit hash is not ordered.
+        $key = {
+            param($v)
+            $base, $stamp = ($v -replace '\.[0-9a-f]+$', '') -split '-', 2
+            if ($stamp.Length -eq 8) { $stamp += '0000' }
+            [pscustomobject]@{ Base = [version]$base; Stamp = [long]$stamp }
+        }
+        try {
+            $new = & $key $latest
+            $old = & $key $current
+            if ($new.Base -lt $old.Base -or ($new.Base -eq $old.Base -and $new.Stamp -le $old.Stamp)) {
+                Write-Host "Agent-Hire $current is as new as or newer than the latest release ($latest); nothing to do." -ForegroundColor Green
+                return
+            }
+        } catch { }
+    }
+    Write-Host "Updating Agent-Hire $current -> $latest in $InstallDir..."
     $bootstrap = Join-Path ([IO.Path]::GetTempPath()) ('agent-hire-update-' + [Guid]::NewGuid().ToString('N').Substring(0, 8) + '.ps1')
     try {
         [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
@@ -261,7 +289,7 @@ switch ($Command) {
     'open' { Start-App; Start-Process $Url }
     'logs' { Get-Content -LiteralPath (Join-Path $Logs 'api.err.log'), (Join-Path $Logs 'agent.err.log') -Tail 50 -ErrorAction SilentlyContinue }
     'version' { Get-Content -LiteralPath (Join-Path $App 'VERSION') }
-    'update' { Update-App }
+    'update' { Update-App -Force:$Force }
     'uninstall' { Remove-App }
     default { Get-Help $PSCommandPath -Detailed; exit 2 }
 }

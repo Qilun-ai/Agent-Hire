@@ -9,7 +9,7 @@ following third-party components, each under its own license.
 |---|---|---|
 | [Node.js](https://nodejs.org/) | `app/runtime/node` (runs the agent) | MIT (`app/runtime/node/LICENSE`) |
 | [uv](https://github.com/astral-sh/uv) | `app/runtime/bin` (runs the careers scraper) | Apache-2.0 or MIT |
-| [all-MiniLM-L6-v2](https://huggingface.co/sentence-transformers/all-MiniLM-L6-v2) | `app/models` (text embeddings) | Apache-2.0 |
+| [all-MiniLM-L6-v2](https://huggingface.co/sentence-transformers/all-MiniLM-L6-v2) | downloaded by the installer into `data/app/models` (text embeddings) | Apache-2.0 |
 | [ONNX Runtime](https://github.com/microsoft/onnxruntime) | linked into the API server | MIT |
 | [DirectML](https://www.nuget.org/packages/Microsoft.AI.DirectML) | Windows package, `app/bin/DirectML.dll` | Microsoft software license (`app/bin/DirectML-LICENSE.txt`) |
 | [Preact](https://preactjs.com/) | web UI (`app/web/dist`) | MIT |

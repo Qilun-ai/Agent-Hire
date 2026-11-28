@@ -8,12 +8,13 @@
 # Options: --no-build packages the existing build output; --no-archive leaves only the unpacked
 # package in dist/.
 #
-# A package is self-contained: the API binary, the web UI, the agent with a
-# private Node.js runtime, the browser extension, the careers scraper with a private uv, and the MiniLM model. Its installer
-# installs or updates (packaging/linux/install.sh, packaging/windows/install.ps1).
+# A package holds the API binary, the web UI, the agent with a private Node.js runtime, the browser
+# extension, and the careers scraper with a private uv. Its installer installs or updates
+# (packaging/linux/install.sh, packaging/windows/install.ps1) and downloads the models from Hugging
+# Face (the MiniLM text model and the job classifiers), keeping them across updates.
 #
 # Needs the developer toolchain (Rust, Node.js, npm) and an internet connection on the first run
-# for the Node.js runtime, uv and MiniLM (later runs reuse dist/.cache). The Windows package is
+# for the Node.js runtime and uv (later runs reuse dist/.cache). The Windows package is
 # cross-compiled with cargo-xwin, which downloads Microsoft's CRT and Windows SDK; set
 # XWIN_ACCEPT_LICENSE=1 once you accept Microsoft's licence terms for them.
 set -euo pipefail
@@ -58,7 +59,8 @@ fi
 
 BASE_VERSION=$(tr -d '[:space:]' <"$ROOT/packaging/VERSION")
 REVISION=$(git -C "$ROOT" rev-parse --short HEAD 2>/dev/null || echo local)
-VERSION="$BASE_VERSION-$(date -u +%Y%m%d).$REVISION"
+# The build time (UTC, to the minute) orders versions; the commit hash identifies the source.
+VERSION="$BASE_VERSION-$(date -u +%Y%m%d%H%M).$REVISION"
 NAME="agent-hire-$VERSION-$PLATFORM-$ARCH"
 STAGE="$DIST/$NAME"
 PAYLOAD="$STAGE/payload"
@@ -138,25 +140,6 @@ uv_runtime() {
   ok "uv $UV_VERSION"
 }
 
-minilm_model() {
-  local target="$PAYLOAD/app/models/all-MiniLM-L6-v2" cached="$CACHE/all-MiniLM-L6-v2" file
-  local base="https://huggingface.co/sentence-transformers/all-MiniLM-L6-v2/resolve/main"
-  local local_copy="$ROOT/apps/api-rs/target/contract-cache/all-MiniLM-L6-v2"
-  mkdir -p "$cached"
-  for file in model.onnx tokenizer.json config.json tokenizer_config.json; do
-    if [ ! -s "$cached/$file" ] && [ -s "$local_copy/$file" ]; then
-      cp "$local_copy/$file" "$cached/$file"
-    fi
-  done
-  fetch "$base/onnx/model.onnx" "$cached/model.onnx"
-  for file in tokenizer.json config.json tokenizer_config.json; do
-    fetch "$base/$file" "$cached/$file"
-  done
-  mkdir -p "$target"
-  cp "$cached"/{model.onnx,tokenizer.json,config.json,tokenizer_config.json} "$target/"
-  ok "MiniLM model"
-}
-
 glibc_floor() { # binaries... -> highest GLIBC_x.y any of them needs
   local binary
   for binary in "$@"; do
@@ -178,18 +161,24 @@ stage_common() {
   # installed here also work on Windows.
   (cd "$PAYLOAD/app/agent" && npm ci --omit=dev --ignore-scripts --no-audit --no-fund >/dev/null) ||
     die "installing the agent's runtime packages failed"
+  # Source maps, TypeScript declarations and readmes are never loaded at run time (about 55 MB);
+  # license files stay.
+  find "$PAYLOAD/app/agent/node_modules" -type f \( -name '*.map' -o -name '*.d.ts' -o -name '*.d.mts' \
+    -o -name '*.d.cts' -o -iname 'README.md' -o -iname 'README.markdown' -o -iname 'CHANGELOG.md' \
+    -o -iname 'HISTORY.md' \) -delete
   (cd "$ROOT/services/careers-scraper" &&
     tar --exclude=.venv --exclude=__pycache__ --exclude='*.pyc' --exclude=.pytest_cache --exclude=tests \
       -cf - pyproject.toml uv.lock companies.json companies src) | tar -xf - -C "$PAYLOAD/app/scraper"
   node_runtime
   uv_runtime
-  minilm_model
   printf '%s\n' "$VERSION" >"$PAYLOAD/app/VERSION"
   install -m 644 "$ROOT/LICENSE" "$ROOT/NOTICE" "$ROOT/THIRD_PARTY_NOTICES.md" "$PAYLOAD/"
 }
 
 stage_linux() {
   local packaging="$ROOT/packaging/linux"
+  # Debug symbols are a fifth of the server binary and are never used by an installed app.
+  ! command -v strip >/dev/null 2>&1 || strip "$PAYLOAD/app/bin/agent-hire-api"
   cp "$ROOT/packaging/icons/agent-hire.png" "$PAYLOAD/app/share/agent-hire.png"
   printf '%s\n' "$ARCH" >"$PAYLOAD/ARCH"
   glibc_floor "$PAYLOAD/app/bin/agent-hire-api" "$PAYLOAD/app/runtime/node/bin/node" >"$PAYLOAD/GLIBC_MIN"

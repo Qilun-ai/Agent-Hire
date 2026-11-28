@@ -352,6 +352,44 @@ function Install-Models([string]$Target) {
     Write-Ok 'job classifier models installed'
 }
 
+# The MiniLM text-matching model is not in the package: it lives in data\app\models, so updates keep
+# it. An update moves it over from the previous app version if that still bundled it; otherwise it is
+# downloaded from Hugging Face once.
+function Test-MiniLm([string]$Path) {
+    return (Test-Path -LiteralPath (Join-Path $Path 'model.onnx')) -and (Test-Path -LiteralPath (Join-Path $Path 'tokenizer.json'))
+}
+
+function Install-MiniLm([string]$Target) {
+    $destination = Join-Path $Target 'data\app\models\all-MiniLM-L6-v2'
+    if (Test-MiniLm $destination) { Write-Ok 'text-matching model already installed'; return }
+    New-Item -ItemType Directory -Force -Path (Split-Path -Parent $destination) | Out-Null
+    foreach ($source in @((Join-Path $Target '.agent-hire\previous\app\models\all-MiniLM-L6-v2'), (Join-Path $Payload 'app\models\all-MiniLM-L6-v2'))) {
+        if (Test-MiniLm $source) {
+            Copy-Item -LiteralPath $source -Destination $destination -Recurse -Force
+            Write-Ok 'text-matching model kept'
+            return
+        }
+    }
+    Write-Info 'downloading the text-matching model from Hugging Face (about 90 MB)'
+    $base = "$ModelsBaseUrl/sentence-transformers/all-MiniLM-L6-v2/resolve/main"
+    $work = "$destination.download"
+    if (Test-Path -LiteralPath $work) { Remove-Item -LiteralPath $work -Recurse -Force }
+    New-Item -ItemType Directory -Force -Path $work | Out-Null
+    try {
+        Save-WithProgress "$base/onnx/model.onnx" (Join-Path $work 'model.onnx') 'Text-matching model'
+        foreach ($file in @('tokenizer.json', 'config.json', 'tokenizer_config.json')) {
+            Save-WithProgress "$base/$file" (Join-Path $work $file) 'Text-matching model files'
+        }
+        if (-not (Test-MiniLm $work)) { throw 'incomplete download' }
+        if (Test-Path -LiteralPath $destination) { Remove-Item -LiteralPath $destination -Recurse -Force }
+        Move-Item -LiteralPath $work -Destination $destination
+        Write-Ok 'text-matching model installed'
+    } catch {
+        Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
+        Write-Warn "could not download the text-matching model ($($_.Exception.Message)); job search falls back to keyword matching until you run: agent-hire update"
+    }
+}
+
 function Add-Shortcut([string]$Target) {
     if ($NoShortcut) { return }
     $shell = New-Object -ComObject WScript.Shell
@@ -412,6 +450,7 @@ Install-Files $target
 Write-Settings $target
 Set-ExtensionAddress $target
 Initialize-Scraper $target
+Install-MiniLm $target
 Install-Models $target
 Add-Shortcut $target
 Add-ToPath $target
