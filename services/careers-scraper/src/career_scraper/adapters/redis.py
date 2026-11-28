@@ -524,6 +524,9 @@ def _workplace_label(value: str | None) -> str | None:
 class Redis(Adapter):
     """Collect only the exact jobs published by redis.io's own careers listing."""
 
+    # Where this reviewed flow starts; the registered-company fallback (cli.py) uses it.
+    START_URL = LISTING_URL
+
     VERIFICATION_REVISION = "redis.first-party-feed-and-jsonld-details.2026-11-08"
 
     def __init__(self, http, company, source, options):

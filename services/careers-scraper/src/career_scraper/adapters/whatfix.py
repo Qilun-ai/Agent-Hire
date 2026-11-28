@@ -640,6 +640,9 @@ def parse_rss_feed(xml_text: str, listing_rows: list[dict], response_url: str = 
 class Whatfix(Adapter):
     """Collect only the exact jobs published on Whatfix's linked Trakstar board."""
 
+    # Where this reviewed flow starts; the registered-company fallback (cli.py) uses it.
+    START_URL = LISTING_URL
+
     VERIFICATION_REVISION = "2026-11-08.1"
 
     async def _read_listing(self, first_url: str) -> dict:

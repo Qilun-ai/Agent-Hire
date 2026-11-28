@@ -43,6 +43,8 @@ def parser():
             q.add_argument("--discovery-dir", type=Path, help="Reuse recorded official-site discovery evidence from this directory")
             q.add_argument("--retry-unavailable", action="store_true", help="On resume, recheck descriptions already confirmed absent from their source")
             q.add_argument("--no-job-export", action="store_true", help="Save SQLite and coverage now; defer large JSONL/CSV regeneration until `careers report`")
+            q.add_argument("--company-timeouts", type=Path,
+                           help="JSON {slug: seconds}: a company still running after its limit is stopped and recorded as failed")
     q = sub.add_parser("report", help="Regenerate JSONL, CSV and coverage reports from a run database")
     q.add_argument("--output", type=Path, default=Path("output/latest"))
     return p
@@ -140,7 +142,9 @@ async def execute(args):
                     # Live discovery found only generic ATS boards (e.g. a Workday apply link) that the company's own
                     # reviewed flow does not enumerate. The company adapter is built around the registered official
                     # careers URL, which is exactly what reviewed evidence records, so run it from there.
-                    evidence.sources = [*evidence.sources, Source(expected_adapter, company.careers_url,
+                    # Adapters whose reviewed flow starts at a fixed listing (an ATS board) say so in START_URL.
+                    start_url = getattr(ADAPTERS[expected_adapter], "START_URL", None) or company.careers_url
+                    evidence.sources = [*evidence.sources, Source(expected_adapter, start_url,
                                                                   {"registered_company_flow": True},
                                                                   evidence_url=company.careers_url)]
                 atomic_json(path, evidence.to_dict())
@@ -201,6 +205,7 @@ async def execute(args):
                         attempt["timings"][key] = attempt["timings"].get(key, 0.0) + seconds
                 attempt["timings"]["source_phase_seconds"] = elapsed(sources_started)
                 complete = bool(source_reports) and all(r["status"] == "complete" for r in source_reports)
+                sources_complete = complete
                 errors = evidence.errors
                 warnings = list(evidence.warnings)
                 if company.scope != "company":
@@ -209,7 +214,14 @@ async def execute(args):
                 if not source_reports:
                     errors = errors + ["no_verified_source_discovered"]
                 count = sum(r["jobs_collected"] for r in source_reports)
+                # A source that failed without saying why still needs a reason in the report.
+                if not count and not errors and any(r["status"] == "failed" and not r.get("errors") for r in source_reports):
+                    errors = errors + ["source_failed_without_an_error_message"]
                 status = "complete" if complete and not errors and not warnings else "partial" if count else "failed"
+                if status == "failed" and sources_complete and not errors:
+                    # Every listing was read to the end and is empty: the company has no openings right now.
+                    # That is a successful scrape, not a failure to retry (review warnings stay in the report).
+                    status = "complete"
                 if args.max_jobs and any(r["status"] == "sampled" for r in source_reports):
                     status = "sampled"
                 report = {"company": company.name, "careers_url": company.careers_url, "status": status,
@@ -220,6 +232,13 @@ async def execute(args):
                 finish_report(report)
                 print(f"{company.name}: {status}; {count} jobs; {report['descriptions_verified']} descriptions verified; {format_duration(report['duration_seconds'])}", flush=True)
                 return status == "complete"
+
+            company_timeouts = {}
+            if getattr(args, "company_timeouts", None):
+                try:
+                    company_timeouts = json.loads(Path(args.company_timeouts).read_text())
+                except (OSError, ValueError):
+                    company_timeouts = {}
 
             async def one(company):
                 queued = time.perf_counter()
@@ -232,7 +251,13 @@ async def execute(args):
                     async with semaphore:
                         started = time.perf_counter()
                         attempt.update(status="running", started_at=now(), queue_wait_seconds=round(elapsed(queued), 6))
-                        return await collect(company, attempt, started)
+                        limit = company_timeouts.get(company.slug)
+                        if not limit:
+                            return await collect(company, attempt, started)
+                        try:
+                            return await asyncio.wait_for(collect(company, attempt, started), timeout=float(limit))
+                        except TimeoutError:
+                            raise RuntimeError(f"stopped after {round(float(limit))}s, over four times its usual time") from None
                 except (asyncio.CancelledError, KeyboardInterrupt) as exc:
                     attempt["status"] = "interrupted"
                     attempt["error"] = f"{type(exc).__name__}: {exc}"

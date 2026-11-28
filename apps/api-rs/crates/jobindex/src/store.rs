@@ -268,7 +268,10 @@ impl JobIndex {
             let mode = if wal_ok(&self.path) { "WAL" } else { "DELETE" };
             connection.query_row(&format!("PRAGMA journal_mode={mode}"), [], |_| Ok(()))?;
         }
-        connection.execute_batch("PRAGMA synchronous=NORMAL")?;
+        // A 128 MB page cache (allocated only as used) keeps a large import from spilling to disk
+        // mid-transaction. Without WAL (FUSE and network drives), a spill takes the exclusive lock
+        // early and blocks every reader until the commit, which is what timed reads out.
+        connection.execute_batch("PRAGMA synchronous=NORMAL; PRAGMA cache_size=-131072")?;
         if first {
             self.initialize(&connection)?;
             if let Ok(mut done) = INITIALIZED.lock() {
@@ -299,8 +302,27 @@ impl JobIndex {
                 [],
             )?;
         }
-        if !table_columns(connection, "runs")?.contains("deadline") {
+        let runs = table_columns(connection, "runs")?;
+        if !runs.contains("deadline") {
             connection.execute("ALTER TABLE runs ADD COLUMN deadline TEXT", [])?;
+        }
+        if !runs.contains("added_jobs") {
+            connection.execute(
+                "ALTER TABLE runs ADD COLUMN added_jobs INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+        }
+        let companies = table_columns(connection, "companies")?;
+        if !companies.contains("last_error") {
+            connection.execute("ALTER TABLE companies ADD COLUMN last_error TEXT", [])?;
+        }
+        if !companies.contains("last_success_at") {
+            connection.execute("ALTER TABLE companies ADD COLUMN last_success_at TEXT", [])?;
+            // Before failures were recorded, a company with jobs indexed had been scraped successfully.
+            connection.execute(
+                "UPDATE companies SET last_success_at=last_import_at WHERE active_jobs > 0",
+                [],
+            )?;
         }
         backfill_countries(connection)?;
         let card = format!("active, {}, {}", posted_expr(""), CARD_COLUMNS.join(", "));
@@ -732,17 +754,38 @@ pub struct ImportCounts {
     pub updated: usize,
     /// Jobs closed because a complete scrape no longer listed them.
     pub closed: usize,
+    /// Rows added to the index, including a company's first (baseline) import.
+    pub inserted: usize,
 }
 
-/// Upserts one company's scraped records. A complete scrape closes jobs it did not see; a
-/// partial one never closes anything.
+/// A scraped record with its derived index row.
+pub type PreparedRecord = (Map<String, Value>, Map<String, Value>);
+
+/// Derives the index rows (rules, skills, locations) for one company's records. This is the slow,
+/// CPU-bound part of an import, so callers run it before opening the write transaction.
+pub fn prepare_records(records: Vec<Map<String, Value>>, slug: &str) -> Vec<PreparedRecord> {
+    records
+        .into_iter()
+        .filter(|record| record.get("title").is_some_and(truthy))
+        .map(|record| {
+            let row = row_from_record(&record, slug);
+            (record, row)
+        })
+        .collect()
+}
+
+/// Upserts one company's prepared records (see [`prepare_records`]). A complete scrape closes jobs
+/// it did not see; a partial one never closes anything. `failure` is the scraper's reason when the
+/// company failed: it is recorded so the company is retried and shown as failing, not as scraped.
+#[allow(clippy::too_many_arguments)]
 pub fn import_company(
     connection: &Connection,
     slug: &str,
     company: &str,
-    records: impl Iterator<Item = Map<String, Value>>,
+    records: impl IntoIterator<Item = PreparedRecord>,
     run_id: &str,
     complete: bool,
+    failure: Option<&str>,
     duration_seconds: Option<f64>,
 ) -> rusqlite::Result<ImportCounts> {
     let stamp = now_iso();
@@ -773,11 +816,7 @@ pub fn import_company(
         UPSERT_COLUMNS.len() + 1,
         UPSERT_COLUMNS.len() + 2
     );
-    for record in records {
-        if !record.get("title").is_some_and(truthy) {
-            continue;
-        }
-        let row = row_from_record(&record, slug);
+    for (record, row) in records {
         let id = row["id"].as_str().unwrap_or("").to_owned();
         if id.is_empty() || id == "None" {
             continue;
@@ -812,6 +851,7 @@ pub fn import_company(
                 ];
                 all.extend(values);
                 connection.execute(&insert, params_from_iter(all))?;
+                counts.inserted += 1;
                 if !baseline {
                     counts.new += 1;
                 }
@@ -852,13 +892,21 @@ pub fn import_company(
         [slug],
         |row| row.get(0),
     )?;
+    let status = match failure {
+        Some(_) => "failed",
+        None if complete => "complete",
+        None => "partial",
+    };
+    let success = failure.is_none().then(|| stamp.clone());
     connection.execute(
         "INSERT INTO companies(slug, company, first_import_at, last_import_at, last_status, last_run_id, active_jobs, \
-         last_duration_seconds) VALUES(?1,?2,?3,?4,?5,?6,?7,?8) ON CONFLICT(slug) DO UPDATE SET company=excluded.company, \
+         last_duration_seconds, last_error, last_success_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10) \
+         ON CONFLICT(slug) DO UPDATE SET company=excluded.company, \
          last_import_at=excluded.last_import_at, last_status=excluded.last_status, last_run_id=excluded.last_run_id, \
-         active_jobs=excluded.active_jobs, \
+         active_jobs=excluded.active_jobs, last_error=excluded.last_error, \
+         last_success_at=COALESCE(excluded.last_success_at, companies.last_success_at), \
          last_duration_seconds=COALESCE(excluded.last_duration_seconds, companies.last_duration_seconds)",
-        params![slug, company, stamp, stamp, if complete { "complete" } else { "partial" }, run_id, active, duration_seconds],
+        params![slug, company, stamp, stamp, status, run_id, active, duration_seconds, failure, success],
     )?;
     Ok(counts)
 }
