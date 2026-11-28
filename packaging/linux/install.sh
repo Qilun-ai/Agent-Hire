@@ -360,6 +360,51 @@ install_models() {
   ok "job classifier models installed"
 }
 
+# The MiniLM text-matching model (job search and ranking) is not in the package either: it lives in
+# data/app/models, so updates keep it. An update moves it over from the previous app version if that
+# still had it bundled; otherwise it is downloaded from Hugging Face once.
+MINILM_REPO="sentence-transformers/all-MiniLM-L6-v2"
+
+valid_minilm() { # dir
+  [ -s "$1/model.onnx" ] && [ -s "$1/tokenizer.json" ]
+}
+
+install_minilm() {
+  local dest="$TARGET/data/app/models/all-MiniLM-L6-v2" source work file
+  local base="$MODELS_BASE_URL/$MINILM_REPO/resolve/main"
+  if valid_minilm "$dest"; then
+    ok "text-matching model already installed"
+    return
+  fi
+  mkdir -p "$(dirname "$dest")"
+  for source in "$TARGET/.agent-hire/previous/app/models/all-MiniLM-L6-v2" "$PAYLOAD/app/models/all-MiniLM-L6-v2"; do
+    if valid_minilm "$source"; then
+      rm -rf "${dest:?}.new"
+      cp -a "$source" "$dest.new" && mv "$dest.new" "$dest"
+      ok "text-matching model kept"
+      return
+    fi
+  done
+  info "downloading the text-matching model from Hugging Face (about 90 MB)"
+  work="$dest.download"
+  rm -rf "${work:?}"
+  mkdir -p "$work"
+  if fetch_model_file "$base/onnx/model.onnx" "$work/model.onnx"; then
+    for file in tokenizer.json config.json tokenizer_config.json; do
+      fetch_model_file "$base/$file" "$work/$file" 2>/dev/null || break
+    done
+  fi
+  if valid_minilm "$work"; then
+    rm -rf "${dest:?}"
+    mv "$work" "$dest"
+    ok "text-matching model installed"
+  else
+    rm -rf "${work:?}"
+    warn "could not download the text-matching model from $base"
+    warn "  job search falls back to keyword matching until you run: agent-hire update"
+  fi
+}
+
 # Puts ~/.local/bin (where the agent-hire command is linked) on PATH for new terminals.
 ensure_path() {
   case ":$PATH:" in *":$HOME/.local/bin:"*) return 0 ;; esac
@@ -452,7 +497,8 @@ main() {
   configure_extension
   step "Preparing the job scraper"
   prepare_scraper
-  step "Job classifier models"
+  step "Models"
+  install_minilm
   install_models
   step "Finishing"
   desktop_integration

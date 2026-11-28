@@ -10,7 +10,7 @@
 #   agent-hire open       start if needed, then open the app in the browser
 #   agent-hire logs       follow the logs
 #   agent-hire version    print the installed version
-#   agent-hire update     download the latest release and update this install (keeps your data)
+#   agent-hire update     update to the latest release if there is a newer one (keeps your data)
 #   agent-hire uninstall  remove the app (asks before deleting your data)
 set -euo pipefail
 
@@ -243,12 +243,51 @@ open_app() {
   fi
 }
 
-# Runs the one-line installer for this folder. exec hands the process over, so this script is no
-# longer being read while the installer replaces it.
-update() {
+# The version in a package name: agent-hire-0.2.0-20261128.04e78f5-linux-x86_64.tar.gz → 0.2.0-20261128.04e78f5
+version_of() { local name=${1#agent-hire-}; printf '%s\n' "${name%-linux-*}"; }
+
+# Sortable form of a version: 0.2.0-202611281430.04e78f5 → 0.2.0.202611281430 (the build hash is not
+# ordered). Older versions stamped only the day (20261128) count as midnight of that day.
+version_key() {
+  local v=${1%.*} stamp
+  stamp=${v#*-}
+  [ "${#stamp}" -ne 8 ] || stamp="${stamp}0000"
+  printf '%s.%s\n' "${v%%-*}" "$stamp"
+}
+
+# Checks the latest release first and downloads only when it is newer (`update --force` reinstalls).
+# The update itself runs the one-line installer for this folder; exec hands the process over, so this
+# script is no longer being read while the installer replaces it.
+update() { # [--force]
   command -v curl >/dev/null 2>&1 || die "curl is required to update"
-  local bootstrap="https://raw.githubusercontent.com/${AGENT_HIRE_REPO:-Qilun-ai/Agent-Hire}/main/install.sh"
-  echo "Updating Agent-Hire $(cat "$APP/VERSION" 2>/dev/null) in $INSTALL_DIR to the latest release…"
+  local repo="${AGENT_HIRE_REPO:-Qilun-ai/Agent-Hire}" current latest name release
+  current=$(cat "$APP/VERSION" 2>/dev/null || true)
+  if [ -n "${AGENT_HIRE_PACKAGE_URL:-}" ]; then
+    name=$(basename "$AGENT_HIRE_PACKAGE_URL")
+  else
+    info "checking for a newer version"
+    release=$(curl -fsSL --connect-timeout 10 --retry 3 -H 'Accept: application/vnd.github+json' \
+      "https://api.github.com/repos/$repo/releases/latest") || die "could not reach GitHub to check for updates"
+    name=$(printf '%s\n' "$release" | grep -o '"name": *"agent-hire-[^"]*-linux-x86_64\.tar\.gz"' | head -1 |
+      sed 's/.*"\(agent-hire-[^"]*\)"$/\1/')
+  fi
+  [ -n "$name" ] || die "the latest release has no Linux package"
+  latest=$(version_of "$name")
+  if [ "${1:-}" != --force ]; then
+    if [ "$latest" = "$current" ]; then
+      ok "Agent-Hire $current is up to date"
+      return 0
+    fi
+    # Update only when the release is strictly newer (same build time with a different hash is not).
+    local newest
+    newest=$(printf '%s\n%s\n' "$(version_key "$latest")" "$(version_key "$current")" | sort -V | tail -1)
+    if [ "$newest" = "$(version_key "$current")" ]; then
+      ok "Agent-Hire $current is as new as or newer than the latest release ($latest); nothing to do"
+      return 0
+    fi
+  fi
+  local bootstrap="https://raw.githubusercontent.com/$repo/main/install.sh"
+  echo "Updating Agent-Hire ${current:-?} → $latest in $INSTALL_DIR…"
   exec bash -c 'set -o pipefail; curl -fsSL --connect-timeout 10 --retry 5 --retry-delay 2 "$1" | bash -s -- --dir "$2"' \
     agent-hire-update "$bootstrap" "$INSTALL_DIR"
 }
@@ -292,7 +331,7 @@ case "${1:-start}" in
   open) open_app ;;
   logs) tail -n 50 -F "$LOGS"/api.log "$LOGS"/agent.log ;;
   version) cat "$APP/VERSION" ;;
-  update) update ;;
+  update) update "${2:-}" ;;
   uninstall) uninstall ;;
   -h | --help | help) sed -n '3,14p' "$0" | sed 's/^# \{0,1\}//' ;;
   *) die "unknown command: $1 (try: $0 help)" ;;
