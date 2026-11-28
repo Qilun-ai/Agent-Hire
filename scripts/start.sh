@@ -169,6 +169,8 @@ ok "web UI built"
 
 # The agent serves the web UI and forwards /api, /ws and /bootstrap to the API.
 export AGENT_HIRE_WEB_DIST="$PWD/apps/web/dist"
+# The agent reads its own and the API's logs from here when diagnosing problems.
+export AGENT_HIRE_LOG_DIR="$(cd "$RUN_DIR" && pwd)"
 
 info "starting Agent-Hire on :$APP_PORT"
 spawn agent env -C apps/agent node dist/main.js

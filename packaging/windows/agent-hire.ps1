@@ -101,7 +101,7 @@ function Set-ConfinedEnvironment {
         XDG_CACHE_HOME = (Join-Path $InstallDir 'cache')
         AGENT_HIRE_DATA_DIR = (Join-Path $Data 'app'); AGENT_HIRE_JOBS_DIR = (Join-Path $Data 'jobs')
         AGENT_HIRE_SCRAPE_RUNS_DIR = (Join-Path $Data 'scrape-runs'); AGENT_HIRE_AGENT_DIR = (Join-Path $Data 'agent')
-        AGENT_HIRE_RUN_DIR = $Run; AGENT_HIRE_WEB_DIST = (Join-Path $App 'web\dist')
+        AGENT_HIRE_RUN_DIR = $Run; AGENT_HIRE_LOG_DIR = $Logs; AGENT_HIRE_WEB_DIST = (Join-Path $App 'web\dist')
         AGENT_HIRE_SCRAPER_DIR = (Join-Path $App 'scraper'); AGENT_HIRE_BUNDLED_MODELS_DIR = (Join-Path $App 'models')
         UV_CACHE_DIR = (Join-Path $InstallDir 'cache\uv'); UV_PYTHON_INSTALL_DIR = (Join-Path $InstallDir 'cache\python')
         UV_PROJECT_ENVIRONMENT = (Join-Path $Data 'scraper-venv'); UV_PYTHON_PREFERENCE = 'only-managed'

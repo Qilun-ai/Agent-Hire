@@ -228,6 +228,7 @@ if (-not $SkipBuild) {
 Write-Host ("starting Agent-Hire on :{0}" -f $AppPort) -ForegroundColor Cyan
 # The agent serves the web UI and forwards /api, /ws and /bootstrap to the API.
 $env:AGENT_HIRE_WEB_DIST = Join-Path $WebDir 'dist'
+$env:AGENT_HIRE_LOG_DIR = $RunDir
 Start-ServiceProcess -Name 'agent' -FilePath 'node' -Arguments @('dist/main.js') -WorkingDirectory $AgentDir
 Wait-Http -Url ("http://127.0.0.1:{0}/agent/health" -f $AppPort) -Label 'agent'
 
