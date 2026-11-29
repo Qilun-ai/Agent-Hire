@@ -11,6 +11,7 @@ import {
   getFillContextForJob,
   health,
   listJobs,
+  fillModels,
   markApplied,
 } from '../shared/api'
 import { fillContextToProfile } from '../shared/fillProfile'
@@ -51,6 +52,7 @@ export default function App() {
   const [agentCheck, setAgentCheck] = useState<AgentCheck>('unknown')
   const [agentDetail, setAgentDetail] = useState('')
   const [jobs, setJobs] = useState<ExtensionJob[]>([])
+  const [models, setModels] = useState<{ decision_model: boolean; main_model: boolean } | null>(null)
   const [jobsError, setJobsError] = useState('')
   const [selectedId, setSelectedId] = useState<string | null>(null)
   const [tab, setTab] = useState<ActiveTab>({ url: '', title: '' })
@@ -74,7 +76,10 @@ export default function App() {
       return
     }
     try {
-      setJobs(await listJobs())
+      const list = await listJobs()
+      setJobs(list)
+      // Which model will fill the forms matters only once there are jobs to fill.
+      setModels(list.length ? await fillModels() : null)
       setJobsError('')
     } catch (e) {
       setJobsError(e instanceof BackendError ? `Could not load your jobs (${e.status}).` : 'Could not load your jobs.')
@@ -355,6 +360,19 @@ export default function App() {
                 </button>
               </div>
               {jobsError && <p className="notice notice-bad">{jobsError}</p>}
+              {jobs.length > 0 && models && !models.decision_model && (
+                models.main_model ? (
+                  <p className="notice">
+                    No decision model is set, so your AI model picks the form answers (a little slower, and it uses
+                    your AI credits). Optional: add one in Agent-Hire → Settings → Job agent.
+                  </p>
+                ) : (
+                  <p className="notice notice-bad">
+                    No model can fill these forms: add an AI model key in Agent-Hire → Settings → AI model (a decision
+                    model is optional).
+                  </p>
+                )
+              )}
               {jobs.length === 0 && !jobsError ? (
                 <div className="empty empty-sm">
                   <p>

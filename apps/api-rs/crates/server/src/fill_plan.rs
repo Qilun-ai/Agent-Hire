@@ -32,6 +32,11 @@ gives, or "SKIP" if the candidate should not fill it. For dropdown/radio fields 
 that matches the chosen value (copy it from the options), or "" if none matches. Never guess a fact.
 Return JSON: {"fields": [{"id": ..., "key": ..., "option": ...}]}"#;
 
+const CHOOSE_SYSTEM: &str = r#"You pick dropdown/radio options for a job application. Each field below has the candidate's
+saved answer and the options the form offers. Return the one option that means the same as the saved answer, copied
+exactly, or "" when no option fits. Never pick an option that changes the meaning of the answer.
+Return JSON: {"answers": [{"id": ..., "option": ...}]}"#;
+
 const WRITE_SYSTEM: &str = r#"You write short answers for job-application questions, for the candidate described below.
 Use ONLY the facts given (saved values, job data, résumé, notes). Never invent experience, numbers, employers or
 skills. If the facts do not answer a question, return "" for it. Plain text, no markdown. Input boxes: one short
@@ -74,6 +79,25 @@ pub async fn plan(
         record: &record,
     };
     Ok(Json(plan.build(inputs.asker).await))
+}
+
+/// `GET /api/v1/fill/models`: which models can fill forms. The decision model is optional; without
+/// it the main AI model picks the answers. With neither, only exact rule matches are filled.
+pub async fn models(State(state): State<Arc<AppState>>) -> Result<Json<Value>, Response> {
+    let app = Arc::clone(&state);
+    let settings = respond::blocking("fill models", move || {
+        Ok::<_, StoreError>(Settings::new(app.settings.all()?))
+    })
+    .await?;
+    let decision = !state
+        .job_index_runtime
+        .decisions()
+        .endpoints_from_settings(true)
+        .is_empty();
+    let main = agent_hire_llm::missing_key(&settings, None).is_none();
+    Ok(Json(
+        json!({ "decision_model": decision, "main_model": main }),
+    ))
 }
 
 fn load(state: &AppState, job_id: &str) -> Result<Inputs, StoreError> {
@@ -232,13 +256,40 @@ impl Plan<'_> {
                 }
             } else if let Some(option) = exact_or_matching(&pick.option, value, &field.options) {
                 fills.push(fill(&pick.id, option, &pick.key, pick.source, from));
-            } else if asker.is_some() {
-                choice_questions.push((field, pick, value));
             } else {
-                skipped.insert(pick.id.clone(), no_option(value));
+                // The decision model, or else the main model, picks the matching option below.
+                choice_questions.push((field, pick, value));
             }
         }
 
+        if asker.is_none() && !choice_questions.is_empty() {
+            // No decision model: the main model picks the option that matches each saved answer.
+            let chosen = self
+                .choose_options(&choice_questions)
+                .await
+                .unwrap_or_default();
+            let by_field: HashMap<&str, &str> = job_data::items(&chosen["answers"])
+                .iter()
+                .filter_map(|row| Some((row["id"].as_str()?, row["option"].as_str()?)))
+                .collect();
+            for (field, pick, value) in choice_questions.drain(..) {
+                let option = by_field
+                    .get(field.id.as_str())
+                    .filter(|option| field.options.iter().any(|known| known == *option));
+                match option {
+                    Some(option) => fills.push(fill(
+                        &field.id,
+                        option,
+                        &pick.key,
+                        "main_model",
+                        job_data::text(&self.values[&pick.key], "source"),
+                    )),
+                    None => {
+                        skipped.insert(field.id.clone(), no_option(value));
+                    }
+                }
+            }
+        }
         if let Some(asker) = asker.filter(|_| !choice_questions.is_empty()) {
             let batch = choice_questions
                 .iter()
@@ -443,6 +494,40 @@ impl Plan<'_> {
                 pick(picks, id, key, job_data::text(row, "option"), "main_model");
             }
         }
+    }
+
+    /// Asks the main model which option matches each saved answer (used without a decision model).
+    async fn choose_options(
+        &self,
+        questions: &[(&PageField, &Pick, &str)],
+    ) -> Result<Value, LlmError> {
+        if agent_hire_llm::missing_key(self.settings, None).is_some() {
+            return Ok(json!({}));
+        }
+        let fields: Vec<&PageField> = questions.iter().map(|(field, _, _)| *field).collect();
+        let answers = questions
+            .iter()
+            .map(|(field, _, value)| {
+                format!(
+                    "- id={}: saved answer “{}”",
+                    field.id,
+                    truncate_chars(value, 200)
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let prompt = format!(
+            "FIELDS:\n{}\n\nSAVED ANSWERS:\n{answers}",
+            fields_text(&fields)
+        );
+        job_data::structured(
+            self.settings,
+            CHOOSE_SYSTEM,
+            &prompt,
+            "Options",
+            list_schema("Options", "answers", "OptionPick", &[("option", "Option")]),
+        )
+        .await
     }
 
     async fn write_answers(&self, fields: &[&PageField]) -> Result<Value, LlmError> {

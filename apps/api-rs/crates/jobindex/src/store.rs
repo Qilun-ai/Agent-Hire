@@ -1104,8 +1104,9 @@ pub fn stats(connection: &Connection) -> rusqlite::Result<Value> {
         [],
         |row| row.get(0),
     )?;
+    // Companies that currently contribute open jobs; attempts that failed or found nothing do not count.
     let (companies, last_import): (i64, Option<String>) = connection.query_row(
-        "SELECT COUNT(*), MAX(last_import_at) FROM companies",
+        "SELECT COALESCE(SUM(active_jobs > 0), 0), MAX(last_import_at) FROM companies",
         [],
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;

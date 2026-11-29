@@ -23,6 +23,15 @@ export async function listJobs(): Promise<ExtensionJob[]> {
   return Array.isArray(body.jobs) ? body.jobs : []
 }
 
+/** Which models can fill forms. The decision model is optional: without it the AI model decides. */
+export async function fillModels(): Promise<{ decision_model: boolean; main_model: boolean } | null> {
+  try {
+    return await backendJson<{ decision_model: boolean; main_model: boolean }>('/api/v1/fill/models')
+  } catch {
+    return null // an older app without this endpoint: say nothing
+  }
+}
+
 /** The fill payload for the job the user picked. Built from the profile when no prepared handoff exists. */
 export function getFillContextForJob(jobId: string): Promise<FillContext> {
   return backendJson<FillContext>(`/api/v1/fill-context?job_id=${encodeURIComponent(jobId)}`)

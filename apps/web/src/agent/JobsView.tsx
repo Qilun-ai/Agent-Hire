@@ -26,7 +26,8 @@ function ago(iso?: string | null) {
 export function JobsView({ api, leads }: { api: ApiFetch; leads: Lead[] }) {
   const [sub, setSub] = useState<"index" | "shortlist">("index");
   const [status, setStatus] = useState<Json | null>(null);
-  const [role, setRole] = useState("software engineer");
+  // The Jobs tab is for browsing on your own: it starts with every job, not the agent's preferences.
+  const [role, setRole] = useState("");
   const [levels, setLevels] = useState<string[]>([]);
   const [hours, setHours] = useState<number | null>(null);
   const [location, setLocation] = useState("");
@@ -134,6 +135,7 @@ export function JobsView({ api, leads }: { api: ApiFetch; leads: Lead[] }) {
       {sub === "index" ? (
         <>
           <form className="jobs-filters" onSubmit={(e) => { e.preventDefault(); void search(1); }}>
+            <DepartmentPicker api={api} value={departments} onChange={setDepartments} />
             <input value={role} onChange={(e) => setRole(e.currentTarget.value)} placeholder="Role (e.g. software engineer)" />
             <select value={hours ?? ""} onChange={(e) => setHours(e.currentTarget.value ? Number(e.currentTarget.value) : null)}>
               {WINDOWS.map((w) => <option key={w.label} value={w.hours ?? ""}>{w.label}</option>)}
@@ -143,7 +145,6 @@ export function JobsView({ api, leads }: { api: ApiFetch; leads: Lead[] }) {
             <input value={titleWords} onChange={(e) => setTitleWords(e.currentTarget.value)} placeholder="Title has (e.g. backend, -senior)"
               title="Words the job title must contain (any of them). Put - in front to exclude: backend, python, -senior, -manager" />
             <CompanyPicker api={api} value={companies} onChange={setCompanies} />
-            <DepartmentPicker api={api} value={departments} onChange={setDepartments} />
             <div className="jobs-levels">
               {LEVELS.map((l) => (
                 <label key={l} className={levels.includes(l) ? "on" : ""}>
