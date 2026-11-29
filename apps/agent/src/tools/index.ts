@@ -590,10 +590,13 @@ export function buildTools(ctx: ToolContext): ToolDefinition[] {
 		define({
 			name: "classify_jobs",
 			label: "Classify job levels",
-			description: "Run the decision model (Kaggle notebook or decision API) over scraped software jobs that have no model verdict yet: role fit + intern/junior/mid/senior/lead. A background job does this continuously while Kaggle is ready; use this to push a batch now and to see how much is left.",
+			description: "Run the optional decision model (Kaggle notebook or decision API) over scraped software jobs that have no model verdict yet: role fit + intern/junior/mid/senior/lead. A background job does this continuously while Kaggle is ready; use this to push a batch now and to see how much is left. Without a decision model nothing is missing: levels come from the built-in level model and roles from rules.",
 			parameters: Type.Object({ limit: Type.Optional(Type.Number({ description: "Jobs to classify now (max 400)" })) }),
 			execute: async ({ limit }) => {
 				const r = await api.post<Json>("/api/v1/jobindex/classify", { limit: Math.min(400, Math.max(1, Math.floor(limit ?? 96))) }, 900_000);
+				if (r.skipped === "no_decision_model") {
+					return ok("No decision model is connected. That is optional and nothing is broken: job levels come from the built-in level model and role matching from rules, and form filling uses the main AI model. Only mention connecting one (Settings → Job agent) if the user asks for sharper role matching.", r);
+				}
 				return ok(compact(r), r);
 			},
 		}),

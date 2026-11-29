@@ -107,6 +107,7 @@ pub fn build(state: Arc<AppState>) -> Router {
         .route("/api/v1/email/check", post(email_routes::check))
         .route("/api/v1/email/poll", post(email_routes::poll))
         .route("/api/v1/fill/plan", post(fill_plan::plan))
+        .route("/api/v1/fill/models", get(fill_plan::models))
         .route(
             "/api/v1/fill/facts",
             get(fill_routes::get_facts).put(fill_routes::put_facts),
