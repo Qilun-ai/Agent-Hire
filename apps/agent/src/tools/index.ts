@@ -369,9 +369,16 @@ export function buildTools(ctx: ToolContext): ToolDefinition[] {
 		define({
 			name: "stop_scrape",
 			label: "Stop scraping",
-			description: "Stop the running scrape now. Companies already finished stay in the index; the rest are skipped. Use it when the user asks to stop, or before starting a different scrape.",
-			parameters: Type.Object({}),
-			execute: async () => {
+			description: "Stop scraping. Without `companies` it stops the whole running scrape: companies already finished stay in the index; the rest are skipped. With `companies` it stops only those (names or slugs) and every other company keeps going in the same run: queued ones are skipped, running ones cancelled, and jobs they already collected are kept without closing any. The result lists companies_cancelled, already_finished, already_cancelled and not_in_run (names that matched no company in the run); tell the user all of them. Use it when the user asks to stop, or before starting a different scrape.",
+			parameters: Type.Object({
+				companies: Type.Optional(Type.Array(Type.String(), { description: "Stop only these companies (names or slugs); omit to stop the whole run" })),
+			}),
+			execute: async ({ companies }) => {
+				if (companies?.length) {
+					const r = await api.post<Json>("/api/v1/jobindex/scrape/cancel", { companies });
+					if (r.reason === "not_running") return ok("No scrape is running, so there is nothing to stop.", r);
+					return ok(compact(r), r);
+				}
 				const r = await api.post<Json>("/api/v1/jobindex/scrape/stop", {});
 				return ok(compact(r), r);
 			},

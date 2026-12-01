@@ -1,5 +1,5 @@
 // Agent Chat: history sidebar + streaming conversation with the Agent-Hire agent.
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { AgentApi, ChatEvent, DisplayItem, Schedule, SessionSummary } from "./agentApi";
 import { Markdown } from "./Markdown";
 import { ToolCard } from "./ToolCard";
@@ -18,8 +18,8 @@ const SUGGESTIONS = [
   "How are my applications doing?",
 ];
 
-function applyEvent(items: DisplayItem[], event: ChatEvent): DisplayItem[] {
-  const next = items.slice();
+/** Applies one live event to `next` in place; the caller passes a fresh copy once per batch. */
+function applyEvent(next: DisplayItem[], event: ChatEvent): void {
   const lastPending = () => {
     for (let i = next.length - 1; i >= 0; i--) if (next[i].kind === "assistant" && next[i].pending) return i;
     return -1;
@@ -27,15 +27,15 @@ function applyEvent(items: DisplayItem[], event: ChatEvent): DisplayItem[] {
   switch (event.type) {
     case "user":
       next.push({ kind: "user", text: String(event.text ?? ""), source: event.source as DisplayItem["source"] });
-      return next;
+      return;
     case "assistant_start":
       next.push({ kind: "assistant", text: "", pending: true });
-      return next;
+      return;
     case "text_delta": {
       let i = lastPending();
       if (i < 0) { next.push({ kind: "assistant", text: "", pending: true }); i = next.length - 1; }
       next[i] = { ...next[i], text: (next[i].text ?? "") + String(event.delta ?? "") };
-      return next;
+      return;
     }
     case "assistant_end": {
       const i = lastPending();
@@ -45,28 +45,67 @@ function applyEvent(items: DisplayItem[], event: ChatEvent): DisplayItem[] {
         if (!finalText.trim() && !error) next.splice(i, 1);
         else next[i] = { kind: "assistant", text: finalText, error };
       } else if (finalText.trim() || error) next.push({ kind: "assistant", text: finalText, error });
-      return next;
+      return;
     }
     case "tool_start":
       next.push({ kind: "tool", id: String(event.id), name: String(event.name), args: event.args });
-      return next;
+      return;
     case "tool_end": {
       const i = next.findIndex((item) => item.kind === "tool" && item.id === event.id);
       const patch = { result: String(event.result ?? ""), details: event.details, isError: Boolean(event.isError) };
       if (i >= 0) next[i] = { ...next[i], ...patch };
       else next.push({ kind: "tool", id: String(event.id), name: String(event.name), ...patch });
-      return next;
+      return;
     }
     case "error":
       next.push({ kind: "assistant", text: "", error: String(event.text ?? "Something went wrong") });
-      return next;
+      return;
     case "notice":
       next.push({ kind: "assistant", text: `_${String(event.text ?? "")}_` });
-      return next;
+      return;
     default:
-      return items;
+      return;
   }
 }
+
+const DISPLAY_EVENTS = new Set(["user", "assistant_start", "text_delta", "assistant_end", "tool_start", "tool_end", "error", "notice"]);
+
+/** One message. Memoised on the item object: only items an event replaced render again. */
+const Message = memo(function Message({ item, onOpenSettings }: { item: DisplayItem; onOpenSettings: () => void }) {
+  if (item.kind === "user") {
+    if (item.source === "schedule") {
+      return <div className="msg-schedule">⏰ Scheduled check-in — {String(item.text).replace(/^\[Scheduled check-in[^\]]*\]\s*/, "")}</div>;
+    }
+    const [body, ...files] = String(item.text).split(/\n(?=\[Attached file)/);
+    return (
+      <div className="msg msg-user">
+        <div className="msg-bubble">
+          {body.startsWith("[Attached file") ? null : body}
+          {[...(body.startsWith("[Attached file") ? [body] : []), ...files].map((f, n) => (
+            <div key={n} className="msg-file">📎 {f.replace(/^\[Attached file: /, "").replace(/ \(.*$/, "")}</div>
+          ))}
+        </div>
+      </div>
+    );
+  }
+  if (item.kind === "tool") return <div className="msg msg-tool"><ToolCard item={item} /></div>;
+  return (
+    <div className="msg msg-agent">
+      {item.text ? <Markdown text={item.text} /> : item.pending ? <span className="typing"><i /><i /><i /></span> : null}
+      {item.error && <div className="msg-error">{item.error}{/key|provider|Settings/i.test(item.error) && <button onClick={onOpenSettings}>Settings</button>}</div>}
+    </div>
+  );
+});
+
+/** The conversation. Kept apart from the composer so typing never re-renders the thread. */
+const Thread = memo(function Thread({ items, running, onOpenSettings }: { items: DisplayItem[]; running: boolean; onOpenSettings: () => void }) {
+  return (
+    <div className="chat-thread">
+      {items.map((item, index) => <Message key={item.kind === "tool" && item.id ? item.id : index} item={item} onOpenSettings={onOpenSettings} />)}
+      {running && !items.some((i) => i.pending) && <div className="msg msg-agent"><span className="typing"><i /><i /><i /></span></div>}
+    </div>
+  );
+});
 
 function groupByDay(sessions: SessionSummary[]) {
   const groups: { label: string; items: SessionSummary[] }[] = [];
@@ -82,7 +121,7 @@ function groupByDay(sessions: SessionSummary[]) {
   return groups;
 }
 
-export function ChatView({ agent, onOpenSettings, focusSignal = 0 }: Props) {
+export const ChatView = memo(function ChatView({ agent, onOpenSettings, focusSignal = 0 }: Props) {
   const [sessions, setSessions] = useState<SessionSummary[]>([]);
   const [filter, setFilter] = useState("");
   const [activeId, setActiveId] = useState<string | null>(() => {
@@ -100,6 +139,12 @@ export function ChatView({ agent, onOpenSettings, focusSignal = 0 }: Props) {
   const stickToBottom = useRef(true);
   const fileInput = useRef<HTMLInputElement>(null);
   const textarea = useRef<HTMLTextAreaElement>(null);
+  // Set synchronously, so a second Enter while a send is in flight is ignored.
+  const sendingRef = useRef(false);
+  const [sending, setSending] = useState(false);
+  const openSettingsRef = useRef(onOpenSettings);
+  openSettingsRef.current = onOpenSettings;
+  const openSettings = useCallback(() => openSettingsRef.current(), []);
 
   const refreshSessions = useCallback(() => {
     agent.sessions().then((list) => { setSessions(list ?? []); }).catch((e) => setError((e as Error).message));
@@ -124,8 +169,29 @@ export function ChatView({ agent, onOpenSettings, focusSignal = 0 }: Props) {
     if (!activeId) { setItems([]); setRunning(false); return; }
     let stop: (() => void) | undefined;
     let cancelled = false;
+    // Streaming sends dozens of deltas a second; apply them once per frame, not once per event.
+    let queue: ChatEvent[] = [];
+    let frame = 0;
+    const flush = () => {
+      frame = 0;
+      const batch = queue;
+      queue = [];
+      if (cancelled || !batch.length) return;
+      setItems((prev) => {
+        const next = prev.slice();
+        for (const event of batch) applyEvent(next, event);
+        return next;
+      });
+    };
+    const enqueue = (event: ChatEvent) => {
+      queue.push(event);
+      if (frame) return;
+      // Hidden tabs get no animation frames; a timer keeps the transcript current for when they return.
+      frame = document.hidden ? window.setTimeout(flush, 500) : window.requestAnimationFrame(flush);
+    };
     const load = () => {
       stop?.();
+      queue = [];
       agent.transcript(activeId).then((t) => {
         if (cancelled) return;
         setItems(t.items);
@@ -144,7 +210,7 @@ export function ChatView({ agent, onOpenSettings, focusSignal = 0 }: Props) {
           if (event.type === "tool_end" && ["add_custom_job", "delete_jobs", "update_job_status", "reset_jobs", "shortlist_jobs"].includes(String(event.name))) {
             window.dispatchEvent(new CustomEvent("leads-refresh"));
           }
-          setItems((prev) => applyEvent(prev, event));
+          if (DISPLAY_EVENTS.has(event.type)) enqueue(event);
         });
       }).catch(() => {
         if (cancelled) return;
@@ -161,6 +227,18 @@ export function ChatView({ agent, onOpenSettings, focusSignal = 0 }: Props) {
     if (el && stickToBottom.current) el.scrollTop = el.scrollHeight;
   }, [items]);
 
+  // Off-screen messages start at an estimated height and settle once drawn, so the thread keeps
+  // growing after the scroll above; follow it while the reader is at the bottom.
+  const hasItems = items.length > 0;
+  useEffect(() => {
+    const el = scroller.current;
+    const thread = el?.firstElementChild;
+    if (!el || !thread || !hasItems) return;
+    const observer = new ResizeObserver(() => { if (stickToBottom.current) el.scrollTop = el.scrollHeight; });
+    observer.observe(thread);
+    return () => observer.disconnect();
+  }, [hasItems]);
+
   useEffect(() => {
     if (!focusSignal) return;
     setDraft((current) => current || "Update my profile: ");
@@ -173,9 +251,16 @@ export function ChatView({ agent, onOpenSettings, focusSignal = 0 }: Props) {
   };
 
   const send = async (text?: string) => {
+    if (sendingRef.current) return;
     const message = (text ?? draft).trim();
-    if (!message && !attachments.length) return;
+    const files = attachments;
+    if (!message && !files.length) return;
+    sendingRef.current = true;
+    setSending(true);
     setError(null);
+    // Clear the box at once; it is restored if the message could not be sent.
+    if (text === undefined) setDraft("");
+    setAttachments([]);
     try {
       let id = activeId;
       if (!id) {
@@ -185,14 +270,17 @@ export function ChatView({ agent, onOpenSettings, focusSignal = 0 }: Props) {
         await new Promise((r) => setTimeout(r, 150));
       }
       stickToBottom.current = true;
-      await agent.send(id, message, attachments.map((a) => a.upload_id));
-      setDraft("");
-      setAttachments([]);
+      await agent.send(id, message, files.map((a) => a.upload_id));
       refreshSessions();
-      textarea.current?.focus();
     } catch (e) {
       setError((e as Error).message);
+      if (text === undefined) setDraft((current) => current || message);
+      setAttachments((current) => (current.length ? current : files));
       agent.status().then((s) => setLlm(s.llm)).catch(() => {});
+    } finally {
+      sendingRef.current = false;
+      setSending(false);
+      textarea.current?.focus();
     }
   };
 
@@ -274,34 +362,7 @@ export function ChatView({ agent, onOpenSettings, focusSignal = 0 }: Props) {
               </div>
             </div>
           ) : (
-            <div className="chat-thread">
-              {items.map((item, index) => {
-                if (item.kind === "user") {
-                  if (item.source === "schedule") {
-                    return <div key={index} className="msg-schedule">⏰ Scheduled check-in — {String(item.text).replace(/^\[Scheduled check-in[^\]]*\]\s*/, "")}</div>;
-                  }
-                  const [body, ...files] = String(item.text).split(/\n(?=\[Attached file)/);
-                  return (
-                    <div key={index} className="msg msg-user">
-                      <div className="msg-bubble">
-                        {body.startsWith("[Attached file") ? null : body}
-                        {[...(body.startsWith("[Attached file") ? [body] : []), ...files].map((f, n) => (
-                          <div key={n} className="msg-file">📎 {f.replace(/^\[Attached file: /, "").replace(/ \(.*$/, "")}</div>
-                        ))}
-                      </div>
-                    </div>
-                  );
-                }
-                if (item.kind === "tool") return <div key={item.id ?? index} className="msg msg-tool"><ToolCard item={item} /></div>;
-                return (
-                  <div key={index} className="msg msg-agent">
-                    {item.text ? <Markdown text={item.text} /> : item.pending ? <span className="typing"><i /><i /><i /></span> : null}
-                    {item.error && <div className="msg-error">{item.error}{/key|provider|Settings/i.test(item.error) && <button onClick={onOpenSettings}>Settings</button>}</div>}
-                  </div>
-                );
-              })}
-              {running && !items.some((i) => i.pending) && <div className="msg msg-agent"><span className="typing"><i /><i /><i /></span></div>}
-            </div>
+            <Thread items={items} running={running} onOpenSettings={openSettings} />
           )}
         </div>
 
@@ -339,7 +400,7 @@ export function ChatView({ agent, onOpenSettings, focusSignal = 0 }: Props) {
             {running ? (
               <button className="chat-send chat-stop" onClick={() => activeId && agent.abort(activeId)}>Stop</button>
             ) : (
-              <button className="chat-send" onClick={() => void send()} disabled={!draft.trim() && !attachments.length}>Send</button>
+              <button className="chat-send" onClick={() => void send()} disabled={sending || (!draft.trim() && !attachments.length)}>{sending ? "Sending…" : "Send"}</button>
             )}
           </div>
           {llm?.configured && <div className="chat-model">{llm.provider} · {llm.model}</div>}
@@ -347,4 +408,4 @@ export function ChatView({ agent, onOpenSettings, focusSignal = 0 }: Props) {
       </section>
     </div>
   );
-}
+});

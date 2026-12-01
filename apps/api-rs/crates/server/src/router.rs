@@ -214,6 +214,10 @@ pub fn build(state: Arc<AppState>) -> Router {
             get(jobindex_routes::scrape_status).post(jobindex_routes::scrape),
         )
         .route("/api/v1/jobindex/scrape/stop", post(jobindex_routes::stop))
+        .route(
+            "/api/v1/jobindex/scrape/cancel",
+            post(jobindex_routes::cancel_companies),
+        )
         .route("/api/v1/errors", post(misc_routes::report_error))
         .route(
             "/api/v1/llm/chat/completions",

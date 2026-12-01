@@ -16,12 +16,14 @@
 .gh-scrape:hover { background: var(--paper-2); border-color: var(--line-2); }
 .gh-scrape-dot { width: 9px; height: 9px; border-radius: 50%; background: var(--ink-3); flex: none; }
 .gh-scrape-live { border-color: rgba(var(--accent-rgb), 0.45); }
-.gh-scrape-live .gh-scrape-dot { background: var(--accent); box-shadow: 0 0 0 0 rgba(var(--accent-rgb, 255, 80, 0), 0.6); animation: gh-live 1.4s infinite; }
+/* The pulse ring animates only transform and opacity, which the compositor runs without repainting. */
+.gh-scrape-live .gh-scrape-dot { position: relative; background: var(--accent); }
+.gh-scrape-live .gh-scrape-dot::after { content: ""; position: absolute; inset: 0; border-radius: 50%; background: rgba(var(--accent-rgb, 255, 80, 0), 0.55); animation: gh-live 1.4s infinite; will-change: transform, opacity; }
 .gh-scrape-idle .gh-scrape-dot { background: var(--ok); }
 .gh-scrape-off .gh-scrape-dot { background: var(--bad); }
 .gh-scrape-bar { width: 70px; height: 5px; border-radius: 999px; background: var(--paper-4); overflow: hidden; }
 .gh-scrape-bar span { display: block; height: 100%; background: var(--accent); transition: width 0.5s; }
-@keyframes gh-live { 0% { box-shadow: 0 0 0 0 rgba(var(--accent-rgb, 255, 80, 0), 0.55); } 70% { box-shadow: 0 0 0 7px rgba(var(--accent-rgb, 255, 80, 0), 0); } 100% { box-shadow: 0 0 0 0 rgba(var(--accent-rgb, 255, 80, 0), 0); } }
+@keyframes gh-live { 0% { transform: scale(1); opacity: 0.8; } 70%, 100% { transform: scale(2.6); opacity: 0; } }
 .gh-body { flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
 .gh-scroll { flex: 1; overflow: auto; }
 .gh-view-loading { display: flex; gap: 10px; align-items: center; padding: 30px; color: var(--ink-3); }
@@ -61,6 +63,8 @@
 .chat-suggestions button { text-align: left; padding: 13px 15px; border: 1px solid var(--line); border-radius: 12px; box-shadow: var(--shadow-xs); transition: border-color 0.15s, box-shadow 0.15s, transform 0.15s; background: var(--card); color: var(--ink); cursor: pointer; font-size: 13px; line-height: 1.4; }
 .chat-suggestions button:hover { border-color: rgba(var(--accent-rgb), 0.45); transform: translateY(-1px); box-shadow: var(--shadow-md); }
 .chat-thread { max-width: 900px; margin: 0 auto; padding: 22px 24px 28px; display: flex; flex-direction: column; gap: 14px; }
+/* Off-screen messages skip layout and paint, so a long chat costs about as much as a short one. */
+.chat-thread > * { content-visibility: auto; contain-intrinsic-size: auto 120px; }
 .msg { display: flex; }
 .msg-user { justify-content: flex-end; }
 .msg-bubble { max-width: 78%; padding: 10px 14px; background: var(--accent-soft); color: var(--ink); border-radius: 16px 16px 4px 16px; white-space: pre-wrap; line-height: 1.5; font-size: 14px; }
@@ -167,6 +171,17 @@
 .jobs-company-list label { display: grid; grid-template-columns: auto 1fr auto; align-items: center; gap: 8px; padding: 5px 6px; border-radius: 6px; cursor: pointer; font-size: 13px; }
 .jobs-company-list label:hover, .jobs-company-list label.on { background: var(--paper-2); }
 .jobs-company-list label .muted { font-size: 11.5px; }
+.jobs-company-row { display: grid; grid-template-columns: 1fr auto auto; align-items: center; gap: 6px; padding-right: 2px; border-radius: 6px; }
+.jobs-company-row:hover, .jobs-company-row.on { background: var(--paper-2); }
+.jobs-company-list .jobs-company-row label { grid-template-columns: auto 1fr; min-width: 0; }
+.jobs-company-list .jobs-company-row label:hover, .jobs-company-list .jobs-company-row.on label { background: transparent; }
+.jobs-company-row label span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.jobs-company-row > .muted { font-size: 11.5px; }
+.jobs-filters .jobs-company-exclude, .jobs-company-exclude { width: 22px; min-width: 22px; height: 22px; display: grid; place-items: center; padding: 0 0 2px; box-shadow: none; border: 1px solid var(--line-2); border-radius: 6px; background: var(--card); color: var(--ink-3); font: inherit; font-size: 15px; line-height: 1; cursor: pointer; }
+.jobs-filters .jobs-company-exclude:hover, .jobs-company-exclude:hover { border-color: var(--bad); color: var(--bad); }
+.jobs-company-row.excluded { background: var(--bad-soft); }
+.jobs-company-row.excluded label span { text-decoration: line-through; color: var(--ink-3); }
+.jobs-filters .jobs-company-row.excluded .jobs-company-exclude, .jobs-company-row.excluded .jobs-company-exclude { background: var(--bad); border-color: var(--bad); color: #fff; }
 .jobs-company-foot { display: flex; justify-content: space-between; align-items: center; font-size: 12px; }
 .jobs-company-foot button { padding: 4px 10px; border: 1px solid var(--line-2); border-radius: 6px; background: var(--card); color: var(--ink); cursor: pointer; font: inherit; }
 .jobs-company-foot button:disabled { opacity: 0.45; cursor: default; }
@@ -254,6 +269,7 @@
 .cp-badge { padding: 1px 7px; border-radius: 999px; font-size: 11px; }
 .cp-badge.done { background: var(--green-soft); color: var(--green-ink); }
 .cp-badge.queued { background: var(--orange-soft); color: var(--orange-ink); }
+.cp-badge.cancelled { background: var(--paper-3, var(--paper-2)); color: var(--ink-3); text-decoration: line-through; }
 .cp-empty { padding: 10px; }
 .cp-foot { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 10px 18px; border-top: 1px solid var(--line); font-size: 11.5px; }
 

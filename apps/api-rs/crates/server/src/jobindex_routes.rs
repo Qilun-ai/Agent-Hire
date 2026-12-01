@@ -52,10 +52,14 @@ pub async fn search(State(state): State<Arc<AppState>>, body: Bytes) -> Response
     let company_slugs = reader
         .string_list("company_slugs", Some(300))
         .unwrap_or_default();
+    let exclude_company_slugs = reader
+        .string_list("exclude_company_slugs", Some(300))
+        .unwrap_or_default();
     let title_keywords = reader
         .string_list("title_keywords", Some(20))
         .unwrap_or_default();
     let remote = reader.optional_boolean("remote");
+    let company_counts = reader.boolean("company_counts").unwrap_or(false);
     let match_profile = reader.boolean("match_profile").unwrap_or(false);
     let sort = reader
         .patterned(
@@ -79,8 +83,10 @@ pub async fn search(State(state): State<Arc<AppState>>, body: Bytes) -> Response
         "locations",
         "companies",
         "company_slugs",
+        "exclude_company_slugs",
         "title_keywords",
         "remote",
+        "company_counts",
         "match_profile",
         "sort",
         "page",
@@ -99,12 +105,14 @@ pub async fn search(State(state): State<Arc<AppState>>, body: Bytes) -> Response
         locations,
         companies,
         company_slugs,
+        exclude_company_slugs,
         title_keywords,
         remote,
         match_profile,
         sort,
         page,
         page_size,
+        company_counts,
     };
     let needs_profile = params.match_profile || params.sort == "match";
     let profile = if needs_profile {
@@ -283,6 +291,7 @@ fn company_listing(
     };
     let planned = list(active, "companies");
     let done = list(active, "imported");
+    let cancelled = list(active, "cancelled");
     let mut rows: Vec<Map<String, Value>> = Vec::new();
     for row in jobindex::catalog(scraper) {
         let slug = row
@@ -293,7 +302,9 @@ fn company_listing(
         let info = indexed.get(&slug);
         let speed = speeds.get(&slug).cloned().unwrap_or_else(|| json!({}));
         let state = planned.contains(&slug).then(|| {
-            if done.contains(&slug) {
+            if cancelled.contains(&slug) {
+                "cancelled"
+            } else if done.contains(&slug) {
                 "done"
             } else {
                 "queued"
@@ -945,6 +956,39 @@ pub async fn stop(State(state): State<Arc<AppState>>, body: Bytes) -> Response {
     .await
     {
         Ok(value) => Json(value).into_response(),
+        Err(response) => response,
+    }
+}
+
+/// `POST /api/v1/jobindex/scrape/cancel` with `{"companies": [names or slugs]}`: stops those
+/// companies in the running scrape and keeps the rest going.
+pub async fn cancel_companies(State(state): State<Arc<AppState>>, body: Bytes) -> Response {
+    let body = match validation::object_body(&body) {
+        Ok(body) => body,
+        Err(response) => return response,
+    };
+    let mut reader = ModelReader::new(&body);
+    let companies = reader
+        .string_list("companies", Some(400))
+        .unwrap_or_default();
+    reader.forbid_extra(&["companies"]);
+    if let Err(response) = reader.finish() {
+        return response;
+    }
+    if companies.is_empty() {
+        return unprocessable("Name at least one company to cancel");
+    }
+    let index = state.jobs.clone();
+    let scraper = scraper_dir(&state);
+    match respond::blocking("cancel scrape companies", move || {
+        jobindex::cancel_companies(&index, &scraper, &companies)
+    })
+    .await
+    {
+        Ok(value) => {
+            state.notify_job_index();
+            Json(value).into_response()
+        }
         Err(response) => response,
     }
 }

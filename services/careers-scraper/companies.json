@@ -233,17 +233,6 @@
    "review_note": null
   },
   {
-   "company": "Bajaj Finserv",
-   "slug": "bajaj-finserv",
-   "careers_url": "https://www.bajajfinserv.in/careers",
-   "status": "verified",
-   "recorded_seconds": 4854.8,
-   "recorded_jobs": 12388,
-   "unavailable_group": null,
-   "unavailable_reason": null,
-   "review_note": null
-  },
-  {
    "company": "Baker Hughes",
    "slug": "baker-hughes",
    "careers_url": "https://careers.bakerhughes.com/global/en/search-results",
@@ -1281,12 +1270,12 @@
    "company": "Jio",
    "slug": "jio",
    "careers_url": "https://careers.jio.com/",
-   "status": "failed_waitlist",
+   "status": "archived",
    "recorded_seconds": 8414.7,
    "recorded_jobs": 14462,
-   "unavailable_group": "verification",
-   "unavailable_reason": "Collected, but the counts did not reconcile during verification",
-   "review_note": "Official careers.jio.com reconciles at snapshot (26,392 unique; jsonl=csv=sqlite=verification) and 3/3 live rendered descriptions match exactly, but 11,930 postings are publisher-empty upstream (11,929 blank detail pages + 1 listing-only PWD row); no official body exists to verify."
+   "unavailable_group": "archived",
+   "unavailable_reason": "Archived: kept for later, not scraped by default",
+   "review_note": "Archived: most postings have no description upstream"
   },
   {
    "company": "JPMorgan Chase",
@@ -1347,12 +1336,12 @@
    "company": "Kotak Mahindra",
    "slug": "kotak-mahindra",
    "careers_url": "https://www.kotak.com/en/about-us/careers.html",
-   "status": "verified",
+   "status": "archived",
    "recorded_seconds": 3692.2,
    "recorded_jobs": 7471,
-   "unavailable_group": null,
-   "unavailable_reason": null,
-   "review_note": null
+   "unavailable_group": "archived",
+   "unavailable_reason": "Archived: kept for later, not scraped by default",
+   "review_note": "Archived: takes about an hour per scrape and is not worth running by default"
   },
   {
    "company": "L&T Infotech",
@@ -1589,12 +1578,12 @@
    "company": "Nation with Namo",
    "slug": "nation-with-namo",
    "careers_url": "https://www.nationwithnamo.com/careers",
-   "status": "failed_waitlist",
+   "status": "archived",
    "recorded_seconds": 4.1,
    "recorded_jobs": 13,
-   "unavailable_group": "no_listing",
-   "unavailable_reason": "No public job listing on the official careers site",
-   "review_note": "Ledger /careers is HTTP 404 and the current www root redirects to the GILP student-program site with no careers link or job cards. The only listing is the unlinked company-owned careers subdomain; all 13 bodies match 13/13 rendered checks, but it is byte-identical to the 2025-08-22 Wayback capture and still says 'contractual role till May 2021', so current membership cannot be certified."
+   "unavailable_group": "archived",
+   "unavailable_reason": "Archived: kept for later, not scraped by default",
+   "review_note": "Archived: no public listing on the official careers site"
   },
   {
    "company": "Navi Technologies",

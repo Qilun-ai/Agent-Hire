@@ -86,7 +86,7 @@ export function CompaniesPanel({ api, open, onClose }: { api: ApiFetch; open: bo
       ...cat,
       rows: visible.filter((c) => c.status === "verified" && c.category === cat.key).sort((a, b) => (a.est_seconds ?? 1e9) - (b.est_seconds ?? 1e9)),
     }));
-    const order = ["no_listing", "blocked", "merged", "verification", "skipped", "review"];
+    const order = ["archived", "no_listing", "blocked", "merged", "verification", "skipped", "review"];
     const unavailable = visible.filter((c) => c.status !== "verified")
       .sort((a, b) => order.indexOf(a.unavailable_group ?? "review") - order.indexOf(b.unavailable_group ?? "review") || a.company.localeCompare(b.company));
     if (unavailable.length) out.push({ key: "unavailable", label: "Not scraped", range: "why each one is unavailable", count: unavailable.length, rows: unavailable, total_seconds: 0, jobs: 0 });
@@ -118,7 +118,7 @@ export function CompaniesPanel({ api, open, onClose }: { api: ApiFetch; open: bo
         {active && (
           <div className="cp-run">
             <div className="cp-run-top">
-              <span className="tc-live">● Scraping {active.companies_done}/{active.companies_planned} · {active.new_jobs} new jobs</span>
+              <span className="tc-live">● Scraping {active.companies_done}/{active.companies_planned} · {active.new_jobs} new jobs{active.cancelled?.length ? ` · ${active.cancelled.length} cancelled` : ""}</span>
               <button onClick={stop}>Stop</button>
             </div>
             <div className="tc-progress"><div style={{ width: `${Math.round((active.companies_done / Math.max(1, active.companies_planned)) * 100)}%` }} /></div>
@@ -165,6 +165,7 @@ export function CompaniesPanel({ api, open, onClose }: { api: ApiFetch; open: bo
                       <span className="cp-jobs">{c.active_jobs ? `${c.active_jobs.toLocaleString()} jobs` : "—"}</span>
                       <span className="cp-state">
                         {c.run_state === "done" ? <span className="cp-badge done">done</span>
+                          : c.run_state === "cancelled" ? <span className="cp-badge cancelled" title="Stopped on request; jobs it already collected were kept">cancelled</span>
                           : c.run_state === "queued" ? <span className="cp-badge queued">queued</span>
                           : c.status === "verified" ? <span className="muted">{ago(c.last_import_at)}</span> : null}
                       </span>

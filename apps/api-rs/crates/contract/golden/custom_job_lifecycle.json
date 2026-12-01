@@ -37,7 +37,7 @@
         "remaining": 1,
         "software_jobs": 1
       },
-      "companies_available": 237,
+      "companies_available": 235,
       "decision_endpoints": [],
       "department_model": {
         "active_jobs": 1,
@@ -151,6 +151,7 @@
         "department_model": false,
         "departments": [],
         "departments_not_understood": [],
+        "exclude_company_slugs": [],
         "keywords": [],
         "levels": [],
         "locations": [],
@@ -989,7 +990,7 @@
         "remaining": 0,
         "software_jobs": 0
       },
-      "companies_available": 237,
+      "companies_available": 235,
       "decision_endpoints": [],
       "department_model": {
         "active_jobs": 0,

@@ -306,6 +306,12 @@ impl JobIndex {
         if !runs.contains("deadline") {
             connection.execute("ALTER TABLE runs ADD COLUMN deadline TEXT", [])?;
         }
+        if !runs.contains("cancelled") {
+            connection.execute(
+                "ALTER TABLE runs ADD COLUMN cancelled TEXT NOT NULL DEFAULT '[]'",
+                [],
+            )?;
+        }
         if !runs.contains("added_jobs") {
             connection.execute(
                 "ALTER TABLE runs ADD COLUMN added_jobs INTEGER NOT NULL DEFAULT 0",
@@ -743,6 +749,20 @@ fn sql_value(value: &Value) -> rusqlite::types::Value {
     }
 }
 
+/// How one company's scrape ended, as the import records it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScrapeOutcome<'a> {
+    /// Every listing was read to the end: jobs it no longer lists are closed.
+    Complete,
+    /// Some jobs were collected but not every listing finished.
+    Partial,
+    /// No jobs; the scraper's reason, kept so the company is retried and shown as failing.
+    Failed(&'a str),
+    /// Stopped on request: what it collected is kept, nothing is closed, and the company's last
+    /// success and measured time stay as they were.
+    Cancelled,
+}
+
 /// Counts from importing one company.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ImportCounts {
@@ -774,20 +794,22 @@ pub fn prepare_records(records: Vec<Map<String, Value>>, slug: &str) -> Vec<Prep
         .collect()
 }
 
-/// Upserts one company's prepared records (see [`prepare_records`]). A complete scrape closes jobs
-/// it did not see; a partial one never closes anything. `failure` is the scraper's reason when the
-/// company failed: it is recorded so the company is retried and shown as failing, not as scraped.
-#[allow(clippy::too_many_arguments)]
+/// Upserts one company's prepared records (see [`prepare_records`]). Only a complete scrape closes
+/// jobs it did not see (see [`ScrapeOutcome`]).
 pub fn import_company(
     connection: &Connection,
     slug: &str,
     company: &str,
     records: impl IntoIterator<Item = PreparedRecord>,
     run_id: &str,
-    complete: bool,
-    failure: Option<&str>,
+    outcome: ScrapeOutcome<'_>,
     duration_seconds: Option<f64>,
 ) -> rusqlite::Result<ImportCounts> {
+    let complete = outcome == ScrapeOutcome::Complete;
+    let failure = match outcome {
+        ScrapeOutcome::Failed(reason) => Some(reason),
+        _ => None,
+    };
     let stamp = now_iso();
     let known: Option<i64> = connection
         .query_row("SELECT 1 FROM companies WHERE slug=?1", [slug], |row| {
@@ -892,12 +914,15 @@ pub fn import_company(
         [slug],
         |row| row.get(0),
     )?;
-    let status = match failure {
-        Some(_) => "failed",
-        None if complete => "complete",
-        None => "partial",
+    let status = match outcome {
+        ScrapeOutcome::Complete => "complete",
+        ScrapeOutcome::Partial => "partial",
+        ScrapeOutcome::Failed(_) => "failed",
+        ScrapeOutcome::Cancelled => "cancelled",
     };
-    let success = failure.is_none().then(|| stamp.clone());
+    let success =
+        matches!(outcome, ScrapeOutcome::Complete | ScrapeOutcome::Partial).then(|| stamp.clone());
+    let duration_seconds = duration_seconds.filter(|_| outcome != ScrapeOutcome::Cancelled);
     connection.execute(
         "INSERT INTO companies(slug, company, first_import_at, last_import_at, last_status, last_run_id, active_jobs, \
          last_duration_seconds, last_error, last_success_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10) \
@@ -909,6 +934,35 @@ pub fn import_company(
         params![slug, company, stamp, stamp, status, run_id, active, duration_seconds, failure, success],
     )?;
     Ok(counts)
+}
+
+/// Closes the open jobs of scraped companies that are no longer in the catalog (`catalog_slugs`),
+/// so a removed scraper's postings do not linger as open forever. Hand-added jobs have no company
+/// row and are never touched. Returns the number of jobs closed.
+pub fn close_removed_companies(
+    connection: &Connection,
+    catalog_slugs: &[String],
+) -> rusqlite::Result<usize> {
+    if catalog_slugs.is_empty() {
+        // An unreadable catalog must not close every job.
+        return Ok(0);
+    }
+    let keep = vec!["?"; catalog_slugs.len()].join(",");
+    let closed = connection.execute(
+        &format!(
+            "UPDATE jobs SET active=0 WHERE active=1 \
+             AND company_slug IN (SELECT slug FROM companies WHERE slug NOT IN ({keep})) \
+             AND company_slug NOT IN ({keep})"
+        ),
+        params_from_iter(catalog_slugs.iter().chain(catalog_slugs.iter())),
+    )?;
+    if closed > 0 {
+        connection.execute(
+            &format!("UPDATE companies SET active_jobs=0 WHERE slug NOT IN ({keep})"),
+            params_from_iter(catalog_slugs.iter()),
+        )?;
+    }
+    Ok(closed)
 }
 
 /// A job added by hand; returns its reference, `custom-<20 hex>`.
