@@ -34,6 +34,7 @@ export function JobsView({ api, leads }: { api: ApiFetch; leads: Lead[] }) {
   const [keywords, setKeywords] = useState("");
   const [titleWords, setTitleWords] = useState("");
   const [companies, setCompanies] = useState<string[]>([]);
+  const [excludedCompanies, setExcludedCompanies] = useState<string[]>([]);
   const [departments, setDepartments] = useState<string[]>([]);
   const [matchProfile, setMatchProfile] = useState(false);
   const [page, setPage] = useState(1);
@@ -61,7 +62,7 @@ export function JobsView({ api, leads }: { api: ApiFetch; leads: Lead[] }) {
         role, levels, since_hours: hours, locations: location ? location.split(",").map((s) => s.trim()).filter(Boolean) : [],
         keywords: keywords ? keywords.split(",").map((s) => s.trim()).filter(Boolean) : [],
         title_keywords: titleWords ? titleWords.split(",").map((s) => s.trim()).filter(Boolean) : [],
-        company_slugs: companies, departments,
+        company_slugs: companies, exclude_company_slugs: excludedCompanies, company_counts: true, departments,
         match_profile: matchProfile, sort: matchProfile ? "match" : "recent", page: nextPage, page_size: 25,
         // Use the verdicts already saved and answer at once: classifying hundreds of jobs inline on a Kaggle
         // notebook takes many minutes; the background classifier keeps filling them in.
@@ -78,7 +79,7 @@ export function JobsView({ api, leads }: { api: ApiFetch; leads: Lead[] }) {
     } finally {
       setBusy(false);
     }
-  }, [api, role, levels, hours, location, keywords, titleWords, companies, departments, matchProfile]);
+  }, [api, role, levels, hours, location, keywords, titleWords, companies, excludedCompanies, departments, matchProfile]);
 
   useEffect(() => { void search(1); /* initial load */ // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -144,7 +145,8 @@ export function JobsView({ api, leads }: { api: ApiFetch; leads: Lead[] }) {
             <input value={keywords} onChange={(e) => setKeywords(e.currentTarget.value)} placeholder="Skills / keywords" />
             <input value={titleWords} onChange={(e) => setTitleWords(e.currentTarget.value)} placeholder="Title has (e.g. backend, -senior)"
               title="Words the job title must contain (any of them). Put - in front to exclude: backend, python, -senior, -manager" />
-            <CompanyPicker api={api} value={companies} onChange={setCompanies} />
+            <CompanyPicker api={api} value={companies} excluded={excludedCompanies} counts={result?.facets?.company_counts ?? null}
+              onChange={(included, excluded) => { setCompanies(included); setExcludedCompanies(excluded); }} />
             <div className="jobs-levels">
               {LEVELS.map((l) => (
                 <label key={l} className={levels.includes(l) ? "on" : ""}>
@@ -201,8 +203,16 @@ export function JobsView({ api, leads }: { api: ApiFetch; leads: Lead[] }) {
   );
 }
 
-/** Pick any number of companies from the index (with their open-job counts), searchable. */
-function CompanyPicker({ api, value, onChange }: { api: ApiFetch; value: string[]; onChange: (v: string[]) => void }) {
+/** Include or exclude companies from the index, searchable. Each company is neutral, included or excluded; with
+ * none included, every company except the excluded ones is searched. Counts are the last search's matches per
+ * company, counted without the company choices, so they show what each company would add. */
+function CompanyPicker({ api, value, excluded, counts, onChange }: {
+  api: ApiFetch;
+  value: string[];
+  excluded: string[];
+  counts: Record<string, number> | null;
+  onChange: (included: string[], excluded: string[]) => void;
+}) {
   const [all, setAll] = useState<{ slug: string; company: string; active_jobs: number }[] | null>(null);
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState("");
@@ -214,8 +224,7 @@ function CompanyPicker({ api, value, onChange }: { api: ApiFetch; value: string[
     void api("/api/v1/jobindex/companies", { timeoutMs: 60_000 }).then(async (r) => {
       if (!r.ok) return;
       const data = await r.json();
-      setAll((data.companies ?? []).filter((c: Json) => c.active_jobs > 0)
-        .sort((a: Json, b: Json) => b.active_jobs - a.active_jobs || a.company.localeCompare(b.company)));
+      setAll((data.companies ?? []).filter((c: Json) => c.active_jobs > 0));
     }).catch(() => undefined);
   }, [open, all, api]);
 
@@ -233,21 +242,32 @@ function CompanyPicker({ api, value, onChange }: { api: ApiFetch; value: string[
     return () => { window.removeEventListener("resize", place); document.removeEventListener("mousedown", onDoc); };
   }, [open]);
 
+  const countOf = useCallback((c: { slug: string; active_jobs: number }) => (counts ? counts[c.slug] ?? 0 : c.active_jobs), [counts]);
   const names = useMemo(() => Object.fromEntries((all ?? []).map((c) => [c.slug, c.company])), [all]);
   const shown = useMemo(() => {
     const q = query.trim().toLowerCase();
-    const list = (all ?? []).filter((c) => !q || c.company.toLowerCase().includes(q) || c.slug.includes(q));
-    // Picked companies stay at the top so they are easy to untick.
-    return [...list.filter((c) => value.includes(c.slug)), ...list.filter((c) => !value.includes(c.slug))];
-  }, [all, query, value]);
-  const toggle = (slug: string) => onChange(value.includes(slug) ? value.filter((s) => s !== slug) : [...value, slug]);
-  const label = !value.length ? "All companies"
-    : value.length === 1 ? (names[value[0]] ?? value[0])
-    : `${value.length} companies`;
+    const list = (all ?? [])
+      .filter((c) => !q || c.company.toLowerCase().includes(q) || c.slug.includes(q))
+      .sort((a, b) => countOf(b) - countOf(a) || a.company.localeCompare(b.company));
+    // Chosen companies stay at the top so they are easy to undo.
+    const chosen = (c: { slug: string }) => value.includes(c.slug) || excluded.includes(c.slug);
+    return [...list.filter(chosen), ...list.filter((c) => !chosen(c))];
+  }, [all, query, value, excluded, countOf]);
+  const toggleInclude = (slug: string) => value.includes(slug)
+    ? onChange(value.filter((s) => s !== slug), excluded)
+    : onChange([...value, slug], excluded.filter((s) => s !== slug));
+  const toggleExclude = (slug: string) => excluded.includes(slug)
+    ? onChange(value, excluded.filter((s) => s !== slug))
+    : onChange(value.filter((s) => s !== slug), [...excluded, slug]);
+  const label = value.length
+    ? (value.length === 1 ? (names[value[0]] ?? value[0]) : `${value.length} companies`)
+    : excluded.length ? `All but ${excluded.length === 1 ? (names[excluded[0]] ?? excluded[0]) : `${excluded.length} companies`}`
+    : "All companies";
+  const summary = [value.length && `${value.length} included`, excluded.length && `${excluded.length} excluded`].filter(Boolean).join(" · ");
 
   return (
     <div className="jobs-company" ref={box}>
-      <button type="button" className={`jobs-company-btn ${value.length ? "on" : ""}`} onClick={() => setOpen((o) => !o)} aria-expanded={open}>
+      <button type="button" className={`jobs-company-btn ${value.length || excluded.length ? "on" : ""}`} onClick={() => setOpen((o) => !o)} aria-expanded={open}>
         {label} ▾
       </button>
       {open && (
@@ -257,17 +277,25 @@ function CompanyPicker({ api, value, onChange }: { api: ApiFetch; value: string[
           <div className="jobs-company-list">
             {!all && <div className="muted">Loading…</div>}
             {all && !shown.length && <div className="muted">No company matches “{query}”.</div>}
-            {shown.map((c) => (
-              <label key={c.slug} className={value.includes(c.slug) ? "on" : ""}>
-                <input type="checkbox" checked={value.includes(c.slug)} onChange={() => toggle(c.slug)} />
-                <span>{c.company}</span>
-                <span className="muted">{c.active_jobs.toLocaleString()}</span>
-              </label>
-            ))}
+            {shown.map((c) => {
+              const isExcluded = excluded.includes(c.slug);
+              return (
+                <div key={c.slug} className={`jobs-company-row ${value.includes(c.slug) ? "on" : ""} ${isExcluded ? "excluded" : ""}`}>
+                  <label>
+                    <input type="checkbox" checked={value.includes(c.slug)} onChange={() => toggleInclude(c.slug)} />
+                    <span>{c.company}</span>
+                  </label>
+                  <span className="muted" title={counts ? "Jobs matching the applied filters" : "Open jobs"}>{countOf(c).toLocaleString()}</span>
+                  <button type="button" className="jobs-company-exclude" aria-pressed={isExcluded}
+                    aria-label={`${isExcluded ? "Stop excluding" : "Exclude"} ${c.company}`} title={isExcluded ? "Excluded: click to include again" : "Exclude this company"}
+                    onClick={() => toggleExclude(c.slug)}>−</button>
+                </div>
+              );
+            })}
           </div>
           <div className="jobs-company-foot">
-            <span className="muted">{value.length ? `${value.length} picked` : "None picked = all companies"}</span>
-            <button type="button" onClick={() => onChange([])} disabled={!value.length}>Clear</button>
+            <span className="muted">{summary || "None picked = all companies"}</span>
+            <button type="button" onClick={() => onChange([], [])} disabled={!value.length && !excluded.length}>Clear</button>
           </div>
         </div>
       )}

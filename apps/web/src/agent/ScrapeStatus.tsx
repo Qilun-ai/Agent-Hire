@@ -64,7 +64,7 @@ export function ScrapeStatus({ api, onOpen }: { api: ApiFetch; onOpen: () => voi
     label = "Scraper status unavailable";
     state = "off";
   } else if (active) {
-    label = `Scraping ${active.companies_done}/${active.companies_planned} · ${active.new_jobs} new`;
+    label = `Scraping ${active.companies_done}/${active.companies_planned} · ${active.new_jobs} new${active.cancelled?.length ? ` · ${active.cancelled.length} cancelled` : ""}`;
     state = "live";
   } else if (last) {
     label = `Last scrape ${ago(last.finished_at || last.started_at)}`;

@@ -39,6 +39,8 @@ pub struct SearchParams {
     pub companies: Vec<String>,
     /// Exact company slugs.
     pub company_slugs: Vec<String>,
+    /// Exact company slugs whose jobs are left out.
+    pub exclude_company_slugs: Vec<String>,
     /// Whole words the title must have (any); `-word` excludes.
     pub title_keywords: Vec<String>,
     /// Only remote jobs.
@@ -51,6 +53,9 @@ pub struct SearchParams {
     pub page: i64,
     /// Jobs per page (at most 25).
     pub page_size: i64,
+    /// Also count the matches per company slug (`facets.company_counts`), with every filter
+    /// except the two company-slug lists, so a picker can show what each company would add.
+    pub company_counts: bool,
 }
 
 /// Normalised skills from the profile: listed skills plus vocabulary skills found in experience
@@ -268,6 +273,13 @@ fn candidates(
             vec!["?"; params.company_slugs.len()].join(",")
         ));
         values.extend(params.company_slugs.iter().cloned());
+    }
+    if !params.exclude_company_slugs.is_empty() {
+        clauses.push(format!(
+            "j.company_slug NOT IN ({})",
+            vec!["?"; params.exclude_company_slugs.len()].join(",")
+        ));
+        values.extend(params.exclude_company_slugs.iter().cloned());
     }
     if !filters.title_any.is_empty() {
         clauses.push(format!(
@@ -577,6 +589,7 @@ pub fn run(
     let total = kept.len() as i64;
     let start = usize::try_from((page - 1) * size).unwrap_or(usize::MAX);
     let mut by_company: Vec<(String, i64)> = Vec::new();
+    let mut by_slug: Map<String, Value> = Map::new();
     let mut by_level: Map<String, Value> = Map::new();
     let mut by_department: Vec<(String, i64)> = Vec::new();
     let bump =
@@ -586,6 +599,11 @@ pub fn run(
         };
     for item in &kept {
         bump(&mut by_company, text(&item.row, "company"));
+        if params.company_counts {
+            let slug = text(&item.row, "company_slug");
+            let count = by_slug.get(slug).and_then(Value::as_i64).unwrap_or(0);
+            by_slug.insert(slug.to_owned(), json!(count + 1));
+        }
         let level = item.level.clone().unwrap_or_else(|| "unknown".to_owned());
         let count = by_level.get(&level).and_then(Value::as_i64).unwrap_or(0);
         by_level.insert(level, json!(count + 1));
@@ -619,7 +637,7 @@ pub fn run(
         .take(12)
         .map(|(code, count)| (code, json!(count)))
         .collect();
-    Ok(json!({
+    let mut result = json!({
         "total_matches": total,
         "total_postings": postings_total,
         "page": page,
@@ -630,6 +648,7 @@ pub fn run(
         "filters": {
             "role": params.role, "role_family": family, "levels": levels, "since_hours": params.since_hours,
             "locations": params.locations, "companies": params.companies, "company_slugs": params.company_slugs,
+            "exclude_company_slugs": params.exclude_company_slugs,
             "title_keywords": params.title_keywords, "remote": params.remote,
             "departments": dept_codes, "departments_not_understood": dept_unknown, "department_model": dept_model,
             "keywords": params.keywords, "match_profile": params.match_profile,
@@ -637,7 +656,24 @@ pub fn run(
         "classification": {"source": decision_source, "decision_endpoints": [], "pending_decisions": 0, "candidates_scanned": rows.len()},
         "profile_skills_used": profile_skills.len(),
         "index": stats,
-    }))
+    });
+    if params.company_counts {
+        let counts = if params.company_slugs.is_empty() && params.exclude_company_slugs.is_empty() {
+            Value::Object(by_slug)
+        } else {
+            // Counted without the company lists; that search has none, so it does not recurse.
+            let broad = SearchParams {
+                company_slugs: Vec::new(),
+                exclude_company_slugs: Vec::new(),
+                page: 1,
+                page_size: 1,
+                ..params.clone()
+            };
+            run(index, &broad, profile)?["facets"]["company_counts"].take()
+        };
+        result["facets"]["company_counts"] = counts;
+    }
+    Ok(result)
 }
 
 fn compact(item: &Match, more_locations: usize, department: Option<&(String, f64)>) -> Value {
@@ -689,6 +725,99 @@ fn compact(item: &Match, more_locations: usize, department: Option<&(String, f64
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn params() -> SearchParams {
+        SearchParams {
+            role: String::new(),
+            keywords: Vec::new(),
+            since_hours: None,
+            levels: Vec::new(),
+            departments: Vec::new(),
+            locations: Vec::new(),
+            companies: Vec::new(),
+            company_slugs: Vec::new(),
+            exclude_company_slugs: Vec::new(),
+            title_keywords: Vec::new(),
+            remote: None,
+            match_profile: false,
+            sort: "recent".to_owned(),
+            page: 1,
+            page_size: 25,
+            company_counts: true,
+        }
+    }
+
+    #[test]
+    fn company_exclusions_and_counts() {
+        let dir = std::env::temp_dir().join(format!("agent-hire-search-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create a private test directory");
+        let index = JobIndex::new(&dir);
+        let connection = index.connect().expect("open the test index");
+        for (title, company, location) in [
+            ("Backend Engineer", "Acme", "Bengaluru"),
+            ("Frontend Engineer", "Acme", "Pune"),
+            ("Data Analyst", "Globex", "Bengaluru"),
+            ("Platform Engineer", "Initech", "Bengaluru"),
+        ] {
+            store::add_custom_job(&connection, title, company, "", "", location, "")
+                .expect("add a test job");
+        }
+        // Hand-added jobs share one slug; give each company its own, as scraped ones have.
+        connection
+            .execute("UPDATE jobs SET company_slug=lower(company)", [])
+            .expect("set company slugs");
+        let profile = Map::new();
+        let counts = |result: &Value| result["facets"]["company_counts"].clone();
+
+        let all = run(&index, &params(), &profile).expect("search everything");
+        assert_eq!(all["total_matches"], 4);
+        assert_eq!(counts(&all), json!({"acme": 2, "globex": 1, "initech": 1}));
+
+        let without_acme = SearchParams {
+            exclude_company_slugs: vec!["acme".to_owned()],
+            ..params()
+        };
+        let result = run(&index, &without_acme, &profile).expect("search without Acme");
+        assert_eq!(
+            result["total_matches"], 2,
+            "an excluded company leaves the total"
+        );
+        assert!(
+            result["jobs"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .all(|job| job["company"] != "Acme"),
+            "no Acme job on the page: {result}"
+        );
+        assert_eq!(
+            counts(&result),
+            json!({"acme": 2, "globex": 1, "initech": 1}),
+            "counts ignore the company lists"
+        );
+
+        let bengaluru_globex = SearchParams {
+            locations: vec!["bengaluru".to_owned()],
+            company_slugs: vec!["globex".to_owned()],
+            ..params()
+        };
+        let result = run(&index, &bengaluru_globex, &profile).expect("search Globex in Bengaluru");
+        assert_eq!(result["total_matches"], 1);
+        assert_eq!(
+            counts(&result),
+            json!({"acme": 1, "globex": 1, "initech": 1}),
+            "counts follow the other filters"
+        );
+
+        let quiet = SearchParams {
+            company_counts: false,
+            ..params()
+        };
+        let result = run(&index, &quiet, &profile).expect("search without counts");
+        assert!(result["facets"].get("company_counts").is_none());
+        drop(connection);
+        std::fs::remove_dir_all(&dir).expect("remove the test directory");
+    }
 
     #[test]
     fn words_and_terms() {

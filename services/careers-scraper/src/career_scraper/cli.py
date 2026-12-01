@@ -45,6 +45,9 @@ def parser():
             q.add_argument("--no-job-export", action="store_true", help="Save SQLite and coverage now; defer large JSONL/CSV regeneration until `careers report`")
             q.add_argument("--company-timeouts", type=Path,
                            help="JSON {slug: seconds}: a company still running after its limit is stopped and recorded as failed")
+            q.add_argument("--cancel-file", type=Path,
+                           help="JSON list of slugs, watched during the run: a listed company is skipped if queued or stopped "
+                                "if running, and recorded as cancelled; the other companies carry on")
     q = sub.add_parser("report", help="Regenerate JSONL, CSV and coverage reports from a run database")
     q.add_argument("--output", type=Path, default=Path("output/latest"))
     return p
@@ -240,6 +243,8 @@ async def execute(args):
                 except (OSError, ValueError):
                     company_timeouts = {}
 
+            cancel_requested = set()
+
             async def one(company):
                 queued = time.perf_counter()
                 attempt = {"company": company.name, "status": "queued", "started_at": None,
@@ -258,7 +263,22 @@ async def execute(args):
                             return await asyncio.wait_for(collect(company, attempt, started), timeout=float(limit))
                         except TimeoutError:
                             raise RuntimeError(f"stopped after {round(float(limit))}s, over four times its usual time") from None
-                except (asyncio.CancelledError, KeyboardInterrupt) as exc:
+                except asyncio.CancelledError:
+                    if company.slug not in cancel_requested:
+                        attempt["status"] = "interrupted"
+                        attempt["error"] = "CancelledError: run stopped"
+                        raise
+                    # Stopped on request: record it as this company's result and let the run carry on.
+                    asyncio.current_task().uncancel()
+                    attempt["status"] = "cancelled"
+                    if store:
+                        store.save_company(company, {
+                            "company": company.name, "careers_url": company.careers_url, "status": "cancelled",
+                            "jobs_collected": 0, "descriptions_verified": 0, "sources": [], "notes": company.notes,
+                            "errors": [], "warnings": ["cancelled_on_request"], "finished_at": now()})
+                    print(f"{company.name}: cancelled on request", flush=True)
+                    return True
+                except KeyboardInterrupt as exc:
                     attempt["status"] = "interrupted"
                     attempt["error"] = f"{type(exc).__name__}: {exc}"
                     raise
@@ -282,7 +302,25 @@ async def execute(args):
                         attempt["queue_wait_seconds"] = round(elapsed(queued), 6)
                     attempt["timings"] = {k: round(v, 6) for k, v in attempt["timings"].items()}
 
-            tasks = [asyncio.create_task(one(c)) for c in companies]
+            by_slug = {c.slug: asyncio.create_task(one(c)) for c in companies}
+            tasks = list(by_slug.values())
+            cancel_file = getattr(args, "cancel_file", None)
+
+            async def watch_cancellations():
+                # The app rewrites the file whole (write, then rename) when the user stops some companies.
+                while True:
+                    try:
+                        wanted = set(json.loads(cancel_file.read_text())) if cancel_file.exists() else set()
+                    except (OSError, ValueError, TypeError):
+                        wanted = set()
+                    for slug in wanted - cancel_requested:
+                        cancel_requested.add(slug)
+                        task = by_slug.get(slug)
+                        if task and not task.done():
+                            task.cancel()
+                    await asyncio.sleep(2)
+
+            watcher = asyncio.create_task(watch_cancellations()) if cancel_file else None
             try:
                 results = await asyncio.gather(*tasks)
                 run_status = "completed"
@@ -291,6 +329,9 @@ async def execute(args):
                     task.cancel()
                 await asyncio.gather(*tasks, return_exceptions=True)
                 raise
+            finally:
+                if watcher:
+                    watcher.cancel()
     except BaseException as exc:
         run_status = "interrupted" if isinstance(exc, (asyncio.CancelledError, KeyboardInterrupt)) else "failed"
         raise

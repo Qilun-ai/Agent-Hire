@@ -17,10 +17,13 @@ use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, 
 use serde_json::{Map, Value, json};
 
 use crate::datetime::DateTime;
-use crate::store::{self, JobIndex, row_object};
+use crate::store::{self, JobIndex, ScrapeOutcome, row_object};
 
 const MAX_COMPANIES_PER_RUN: usize = 400;
 static RUN_MUTATION: Mutex<()> = Mutex::new(());
+
+/// In a run's output folder: the slugs the scraper should stop, as a JSON list.
+const CANCEL_FILE: &str = "cancel-companies.json";
 
 /// Interval between scrape import and refresh ticks.
 pub const SCRAPE_TICK_SECONDS: u64 = 30;
@@ -240,16 +243,19 @@ pub fn public(row: Option<&Map<String, Value>>) -> Value {
     let Some(row) = row else { return Value::Null };
     let planned = json_list(row, "companies");
     let imported: HashSet<String> = json_list(row, "imported").into_iter().collect();
+    let cancelled = json_list(row, "cancelled");
     let remaining: Vec<&String> = planned
         .iter()
-        .filter(|slug| !imported.contains(*slug))
+        .filter(|slug| !imported.contains(*slug) && !cancelled.contains(slug))
         .take(20)
         .collect();
     let mut view = json!({
         "id": row.get("id"), "kind": row.get("kind"), "status": row.get("status"), "started_at": row.get("started_at"),
-        "finished_at": row.get("finished_at"), "companies_planned": planned.len(), "companies_done": imported.len(),
+        "finished_at": row.get("finished_at"), "companies_planned": planned.len(),
+        "companies_done": imported.union(&cancelled.iter().cloned().collect()).count(),
         "new_jobs": row.get("new_jobs"), "seen_jobs": row.get("seen_jobs"), "remaining": remaining,
         "added_jobs": row.get("added_jobs").cloned().unwrap_or(json!(0)),
+        "cancelled": cancelled,
     });
     if let Some(deadline) = row.get("deadline").filter(|value| !value.is_null()) {
         view["deadline"] = deadline.clone();
@@ -440,6 +446,8 @@ pub fn start_run(
             ))
         })
         .collect();
+    // The scraper watches this file and stops the companies listed in it (see cancel_companies).
+    command.arg("--cancel-file").arg(out.join(CANCEL_FILE));
     let caps_path = out.join("company-timeouts.json");
     if !caps.is_empty() && fs::write(&caps_path, Value::Object(caps).to_string()).is_ok() {
         command.arg("--company-timeouts").arg(&caps_path);
@@ -477,7 +485,7 @@ pub fn start_run(
         let mut child = child;
         let _ = child.wait();
     });
-    connection.execute(
+    let recorded = connection.execute(
         "INSERT INTO runs(id, kind, status, started_at, companies, pid, output_dir, deadline) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
         params![
             run_id,
@@ -489,7 +497,13 @@ pub fn start_run(
             out.to_string_lossy(),
             budget_minutes.map(deadline_after)
         ],
-    )?;
+    );
+    if let Err(error) = recorded {
+        // An unrecorded scraper would run on untracked (never imported, never stopped), and the next
+        // tick would start another: stop it before reporting the failure.
+        stop_process_tree(pid);
+        return Err(error);
+    }
     let row = connection.query_row("SELECT * FROM runs WHERE id=?1", [&run_id], row_object)?;
     Ok(json!({ "started": true, "run": public(Some(&row)), "unknown": unknown }))
 }
@@ -526,6 +540,111 @@ pub fn stop_run(index: &JobIndex, run_id: Option<&str>) -> rusqlite::Result<Valu
     )?;
     cleanup(text(&row, "output_dir"));
     Ok(json!({ "stopped": true, "run": public(Some(&fresh)) }))
+}
+
+/// Stops the named companies in the running run and lets the rest carry on. Queued companies are
+/// skipped and running ones cancelled; what they collected is still imported, as an incomplete
+/// scrape. Returns which names were cancelled, which had already finished and which matched no
+/// company in the run.
+pub fn cancel_companies(
+    index: &JobIndex,
+    scraper: &Path,
+    names: &[String],
+) -> rusqlite::Result<Value> {
+    let _mutation = RUN_MUTATION.lock().unwrap_or_else(PoisonError::into_inner);
+    let connection = index.connect()?;
+    let Some(run) = active_run(&connection)?.filter(|run| alive(run["pid"].as_i64())) else {
+        return Ok(json!({ "cancelled": false, "reason": "not_running" }));
+    };
+    // Bring in companies that finished since the last tick, so they are reported as finished.
+    import_finished_companies(&connection, &run)?;
+    let run = connection.query_row(
+        "SELECT * FROM runs WHERE id=?1",
+        [text(&run, "id")],
+        row_object,
+    )?;
+    let reports = PathBuf::from(text(&run, "output_dir")).join("companies");
+    let planned = json_list(&run, "companies");
+    let imported = json_list(&run, "imported");
+    let mut cancelled = json_list(&run, "cancelled");
+    let catalog_names: HashMap<String, String> = catalog(scraper)
+        .iter()
+        .map(|row| {
+            (
+                text(row, "slug").to_owned(),
+                text(row, "company").to_owned(),
+            )
+        })
+        .collect();
+    let name_of = |slug: &str| {
+        catalog_names
+            .get(slug)
+            .cloned()
+            .unwrap_or_else(|| slug.to_owned())
+    };
+    let mut now_cancelled = Vec::new();
+    let mut already_finished = Vec::new();
+    let mut already_cancelled = Vec::new();
+    let mut not_in_run = Vec::new();
+    for name in names {
+        let folded = name.trim().to_lowercase();
+        if folded.is_empty() {
+            continue;
+        }
+        // Slug or full name first; otherwise a part of a name that fits exactly one company in the run.
+        let exact = planned
+            .iter()
+            .find(|slug| **slug == folded || name_of(slug).to_lowercase() == folded);
+        let partial = || {
+            let hits: Vec<&String> = planned
+                .iter()
+                .filter(|slug| name_of(slug).to_lowercase().contains(&folded))
+                .collect();
+            (hits.len() == 1).then(|| hits[0])
+        };
+        let Some(slug) = exact.or_else(partial) else {
+            not_in_run.push(name.clone());
+            continue;
+        };
+        let entry = json!({ "slug": slug, "company": name_of(slug) });
+        if imported.contains(slug) || reports.join(format!("{slug}.json")).exists() {
+            already_finished.push(entry);
+        } else if cancelled.contains(slug) {
+            already_cancelled.push(entry);
+        } else {
+            cancelled.push(slug.clone());
+            now_cancelled.push(entry);
+        }
+    }
+    if !now_cancelled.is_empty() {
+        let output_dir = PathBuf::from(text(&run, "output_dir"));
+        // Written whole and renamed into place, so the scraper never reads half a list.
+        let staging = output_dir.join(format!("{CANCEL_FILE}.tmp"));
+        let written = fs::write(&staging, json!(cancelled).to_string())
+            .and_then(|()| fs::rename(&staging, output_dir.join(CANCEL_FILE)));
+        if let Err(error) = written {
+            return Ok(
+                json!({ "cancelled": false, "reason": "write_failed", "error": error.to_string() }),
+            );
+        }
+        connection.execute(
+            "UPDATE runs SET cancelled=?1 WHERE id=?2",
+            params![python_json_dumps(&json!(cancelled), true), text(&run, "id")],
+        )?;
+    }
+    let fresh = connection.query_row(
+        "SELECT * FROM runs WHERE id=?1",
+        [text(&run, "id")],
+        row_object,
+    )?;
+    Ok(json!({
+        "cancelled": !now_cancelled.is_empty(),
+        "companies_cancelled": now_cancelled,
+        "already_finished": already_finished,
+        "already_cancelled": already_cancelled,
+        "not_in_run": not_in_run,
+        "run": public(Some(&fresh)),
+    }))
 }
 
 /// The scraper's reason when a company failed outright (no jobs); `None` when it collected jobs.
@@ -625,6 +744,15 @@ fn import_with_notify(
         // Derive the rows before taking the write lock: it is the slow part of an import.
         let records = store::prepare_records(company_records(&database, &company)?, &slug);
         let failure = report_failure(&report);
+        let outcome = if report["status"].as_str() == Some("cancelled") {
+            ScrapeOutcome::Cancelled
+        } else if let Some(reason) = failure.as_deref() {
+            ScrapeOutcome::Failed(reason)
+        } else if report_complete(&report) {
+            ScrapeOutcome::Complete
+        } else {
+            ScrapeOutcome::Partial
+        };
         let transaction = Transaction::new_unchecked(connection, TransactionBehavior::Immediate)?;
         let current =
             transaction.query_row("SELECT * FROM runs WHERE id=?1", [&run_id], row_object)?;
@@ -632,16 +760,21 @@ fn import_with_notify(
         if imported.contains(&slug) {
             continue;
         }
-        let counts = store::import_company(
-            &transaction,
-            &slug,
-            &company,
-            records,
-            &run_id,
-            report_complete(&report),
-            failure.as_deref(),
-            duration,
-        )?;
+        // A company stopped before it collected anything leaves the index as it was: recording it
+        // would make its first real scrape count every job as new instead of as a baseline.
+        let counts = if outcome == ScrapeOutcome::Cancelled && records.is_empty() {
+            store::ImportCounts::default()
+        } else {
+            store::import_company(
+                &transaction,
+                &slug,
+                &company,
+                records,
+                &run_id,
+                outcome,
+                duration,
+            )?
+        };
         imported.push(slug);
         imported.sort();
         transaction.execute(
@@ -705,8 +838,15 @@ pub fn tick(
                 let id = text(&run, "id");
                 let fresh =
                     connection.query_row("SELECT * FROM runs WHERE id=?1", [id], row_object)?;
-                let done = import_with_notify(&connection, &fresh, &mut notify)?;
-                let status = if done >= json_list(&fresh, "companies").len() {
+                import_with_notify(&connection, &fresh, &mut notify)?;
+                // A cancelled company counts as handled even if the scraper stopped it before it reported.
+                let current =
+                    connection.query_row("SELECT * FROM runs WHERE id=?1", [id], row_object)?;
+                let done: HashSet<String> = json_list(&current, "imported")
+                    .into_iter()
+                    .chain(json_list(&current, "cancelled"))
+                    .collect();
+                let status = if done.len() >= json_list(&fresh, "companies").len() {
                     "finished"
                 } else {
                     "finished_partial"
@@ -723,6 +863,13 @@ pub fn tick(
         }
     }
     if mode == TickMode::Periodic {
+        let slugs: Vec<String> = catalog(scraper)
+            .iter()
+            .map(|row| text(row, "slug").to_owned())
+            .collect();
+        if store::close_removed_companies(&index.connect()?, &slugs)? > 0 {
+            notify();
+        }
         maybe_start_refresh(index, settings, scraper)?;
         store::recompute_rules(&mut index.connect()?, 8000)?;
     }

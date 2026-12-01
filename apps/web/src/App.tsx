@@ -61,6 +61,8 @@ export default function App() {
     }
   }, []);
 
+  const openAiSettings = useCallback(() => go("settings", "ai"), [go]);
+
   useEffect(() => {
     const onPop = () => setLocation(readLocation());
     window.addEventListener("popstate", onPop);
@@ -130,7 +132,7 @@ export default function App() {
         <ErrorBoundary label={label} api={api}>
           <Suspense fallback={<div className="gh-view-loading"><span className="spinner" /> Opening…</div>}>
             <div style={{ display: tab === "chat" ? "contents" : "none" }}>
-              <ChatView agent={agent} onOpenSettings={() => go("settings", "ai")} focusSignal={composeHint} />
+              <ChatView agent={agent} onOpenSettings={openAiSettings} focusSignal={composeHint} />
             </div>
             {tab === "jobs" && <JobsView api={api} leads={leads} />}
             {tab === "applications" && <ApplicationsView api={api} leads={leads} summary={summary} cartCount={cart.length} />}

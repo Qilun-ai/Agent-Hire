@@ -1,0 +1,11 @@
+{
+ "_about": "Agent-Hire's own changes to the vendored careers catalog, applied by scripts/vendor_careers_catalog.py on every refresh. archived: kept (the scraper code stays), but left out of default, category and scheduled scrapes; the agent can still scrape one by name. removed: dropped from the catalog; the app closes the jobs already indexed from it. Discussed in GitHub issue #12.",
+ "archived": {
+  "kotak-mahindra": "Archived: takes about an hour per scrape and is not worth running by default",
+  "jio": "Archived: most postings have no description upstream",
+  "nation-with-namo": "Archived: no public listing on the official careers site"
+ },
+ "removed": {
+  "bajaj-finserv": "Not working reliably; the time spent running and troubleshooting it was not worth it"
+ }
+}

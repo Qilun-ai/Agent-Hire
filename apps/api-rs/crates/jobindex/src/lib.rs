@@ -30,14 +30,14 @@ pub use levels::{LevelResult, classify_level, extract_experience, title_level};
 pub use model_directories::ModelDirectories;
 pub use rules::{LEVELS, normalize_level, parse_posted, role_family, rule_is_software, rule_level};
 pub use runs::{
-    SPEED_CATEGORIES, SPEED_KEYS, active_run, catalog, company_speeds, import_finished_companies,
-    public as public_run, refresh_hours, run_status, scraper_dir, start_run, stop_run,
-    verified_slugs,
+    SPEED_CATEGORIES, SPEED_KEYS, active_run, cancel_companies, catalog, company_speeds,
+    import_finished_companies, public as public_run, refresh_hours, run_status, scraper_dir,
+    start_run, stop_run, verified_slugs,
 };
 pub use search::{PAGE_MAX, SearchParams, profile_skill_set, run as search};
 pub use skills::{extract_skills, normalize_skill, software_skills, tokens};
 pub use store::{
-    ImportCounts, JobIndex, RULES_VERSION, add_custom_job, decisions_for, delete_jobs, get_job,
-    import_company, jobs_dir, lead_id_for, now_iso, posted_expr, recompute_rules, reset_index,
-    row_object, sql_json, stats, stats_cached,
+    ImportCounts, JobIndex, RULES_VERSION, ScrapeOutcome, add_custom_job, close_removed_companies,
+    decisions_for, delete_jobs, get_job, import_company, jobs_dir, lead_id_for, now_iso,
+    posted_expr, recompute_rules, reset_index, row_object, sql_json, stats, stats_cached,
 };
